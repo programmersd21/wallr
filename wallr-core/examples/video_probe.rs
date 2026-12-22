@@ -13,9 +13,11 @@ fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let path = args.next().expect("usage: video_probe <video> [backend]");
     if path == "--capabilities" {
+        // no video needed, just report what this ffmpeg build supports.
         print_capabilities();
         return ExitCode::SUCCESS;
     }
+    // default to software: it always works, and a wrong hw pick just muddies the numbers.
     let backend = match args.next().as_deref() {
         Some("vaapi") => HwAccel::Vaapi,
         Some("nvdec") => HwAccel::Nvdec,
@@ -43,10 +45,13 @@ fn main() -> ExitCode {
     let start = Instant::now();
     let deadline = Duration::from_secs(5);
 
+    // decode for at most 5 seconds or 300 frames, whichever ends first - long
+    // enough to get a stable fps number, short enough to be pleasant.
     while start.elapsed() < deadline && count < 300 {
         match decoder.next_frame() {
             Some(frame) => {
                 count += 1;
+                // every 25th frame: enough to see pts advancing, not a wall of text.
                 if count % 25 == 1 {
                     println!(
                         "  frame {count}: pts={:?} {}x{} bytes={}",
@@ -58,6 +63,8 @@ fn main() -> ExitCode {
                 }
             }
             None => {
+                // the decoder produces frames on its own thread; nothing yet
+                // is not an error, just yield and try again.
                 dropped += 1;
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -78,6 +85,8 @@ fn main() -> ExitCode {
         decoder.dropped_frames()
     );
     println!("fallback occurred: {}", decoder.fallback_occurred());
+    // the same pass/fail rule the daemon's probe uses: enough frames *and*
+    // the decoder never reported failure.
     let passed = probe_succeeded(count, state);
     println!("result: {}", if passed { "pass" } else { "fail" });
     if passed {
@@ -107,6 +116,7 @@ fn print_capabilities() {
 }
 
 fn h264_supports_pixel_format(pixel_format: ffmpeg_next::ffi::AVPixelFormat) -> bool {
+    // walks h264's hw configs looking for one that can produce this pix fmt.
     unsafe {
         let codec =
             ffmpeg_next::ffi::avcodec_find_decoder(ffmpeg_next::ffi::AVCodecID::AV_CODEC_ID_H264);

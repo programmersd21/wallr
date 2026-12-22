@@ -6,6 +6,9 @@
 
 use serde::{Deserialize, Serialize};
 
+/// How the wallpaper source is mapped onto the monitor surface.
+/// `Fill` crops to cover the whole output, `Fit` letterboxes, `Stretch` ignores
+/// aspect ratio, `Center` keeps native size and `Tile` repeats.
 #[derive(Debug, Clone, Serialize, Deserialize, clap::ValueEnum, Default, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum ScalingMode {
@@ -17,6 +20,8 @@ pub enum ScalingMode {
     Tile,
 }
 
+/// External tool we shell out to for generating a colour palette from the
+/// current wallpaper. `None` disables theme generation entirely.
 #[derive(Debug, Clone, Serialize, Deserialize, clap::ValueEnum, Default, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeProvider {
@@ -27,6 +32,8 @@ pub enum ThemeProvider {
     None,
 }
 
+/// Which GPU adapter the renderer should pick. `Named` matches an adapter
+/// name substring, for machines where auto/integrated/discrete isn't enough.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum GpuSelection {
@@ -37,6 +44,8 @@ pub enum GpuSelection {
     Named(String),
 }
 
+// Hand-rolled because `Named` swallows every string that isn't one of the
+// three keywords - the derive would only know the fixed variant names.
 impl<'de> serde::Deserialize<'de> for GpuSelection {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -52,6 +61,8 @@ impl<'de> serde::Deserialize<'de> for GpuSelection {
     }
 }
 
+// Inverse of the deserializer above, so a config value survives a
+// load -> display -> save round trip.
 impl std::fmt::Display for GpuSelection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

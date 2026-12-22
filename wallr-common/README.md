@@ -1,13 +1,13 @@
 # wallr-common
 
-Shared command, configuration, effect, and ipc types for wallr. This crate
+shared command, configuration, effect, and ipc types for wallr. this crate
 does not depend on wayland, wgpu, or ffmpeg.
 
 ```toml
 [dependencies]
-wallr-common = "0.8.12"
+wallr-common = "0.9.0"
 ```
 
 ## license
 
-MIT. See [LICENSE](../LICENSE).
+mit. see [license](../LICENSE).

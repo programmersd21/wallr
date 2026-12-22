@@ -6,13 +6,20 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+/// playback state for one video. decoder, scheduler and the prefetched frame
+/// each get their own mutex so the render thread and the control thread don't
+/// fight over a single lock.
 pub struct VideoPlayback {
     decoder: Mutex<Option<VideoDecoder>>,
     scheduler: Mutex<Option<FrameScheduler>>,
     pending_frame: Mutex<Option<VideoFrame>>,
+    /// identifies the current playback. async tasks capture it and bail when it
+    /// changes, so a slow decoder from an old wallpaper can't stomp the new one.
     generation: AtomicU64,
 }
 
+/// a decoder that's open and validated but not committed yet. lets the caller
+/// inspect metadata (and refuse it) before tearing down whatever is playing.
 pub struct PreparedVideoPlayback {
     decoder: VideoDecoder,
     metadata: VideoMetadata,
@@ -24,6 +31,8 @@ impl PreparedVideoPlayback {
         &self.metadata
     }
 
+    /// the prefetched first frame, if one arrived before the timeout. none
+    /// just means the caller starts from a blank surface for a moment.
     pub fn take_first_frame(&mut self) -> Option<VideoFrame> {
         self.first_frame.take()
     }
@@ -39,10 +48,14 @@ impl VideoPlayback {
             decoder: Mutex::new(None),
             scheduler: Mutex::new(None),
             pending_frame: Mutex::new(None),
+            // u64::MAX = "no playback", so no real generation ever matches it.
             generation: AtomicU64::new(u64::MAX),
         }
     }
 
+    /// prepare-and-commit in one step: no metadata validation, no wait for the
+    /// first frame. the daemon uses the split version below; this is the
+    /// simple path.
     pub fn start(
         &self,
         path: &Path,
@@ -62,6 +75,9 @@ impl VideoPlayback {
         Ok(self.commit(prepared, generation))
     }
 
+    /// opens the decoder, hands metadata to `validate` (which may reject the
+    /// video), then waits up to `first_frame_timeout` for a first frame.
+    /// a timeout is only a warning - playback can start blank and catch up.
     pub fn prepare<F>(
         path: &Path,
         hw_accel: HwAccel,
@@ -77,6 +93,8 @@ impl VideoPlayback {
         let metadata = decoder.metadata().clone();
         validate(&metadata)?;
         let deadline = Instant::now() + first_frame_timeout;
+        // poll instead of blocking: the decoder has no blocking wait api, and
+        // a 5ms nap costs nothing next to decoding a frame.
         let first_frame = loop {
             if let Some(frame) = decoder.next_frame() {
                 break Some(frame);
@@ -100,6 +118,9 @@ impl VideoPlayback {
         })
     }
 
+    /// swaps a prepared decoder in, killing whatever was playing. the
+    /// generation is bumped before the new state lands so stale tasks from the
+    /// old video see the change and give up.
     pub fn commit(&self, prepared: PreparedVideoPlayback, generation: u64) -> VideoMetadata {
         let PreparedVideoPlayback {
             decoder,
@@ -129,12 +150,14 @@ impl VideoPlayback {
         *self.lock_pending() = None;
     }
 
-    /// Stops playback only when `generation` is still active.
-    /// Superseded callers cannot stop their successor's playback.
+    /// stops playback only when `generation` is still active.
+    /// superseded callers cannot stop their successor's playback.
     pub fn stop_generation(&self, generation: u64) {
         let mut decoder = self.lock_decoder();
         let mut scheduler = self.lock_scheduler();
         let mut pending = self.lock_pending();
+        // hold all three locks while checking, otherwise a start could slip in
+        // between the check and the clear.
         if self.generation.load(Ordering::Acquire) != generation {
             return;
         }
@@ -145,6 +168,8 @@ impl VideoPlayback {
     }
 
     pub fn pause(&self) {
+        // both sides pause: the scheduler stops handing out deadlines and the
+        // decoder stops filling its queue, so nothing races ahead.
         if let Some(s) = self.lock_scheduler().as_mut() {
             s.pause();
         }
@@ -177,9 +202,12 @@ impl VideoPlayback {
         }
         if let Some(d) = decoder.as_mut() {
             d.seek(timestamp)?;
+            // frames queued before the seek point are now garbage.
             d.drain();
         }
         scheduler.seek(timestamp)?;
+        // the prefetched frame is from the old position too - drop it or it
+        // flashes once after the seek.
         *pending = None;
         tracing::info!("Video seeked to {:?}", timestamp);
         Ok(())
@@ -189,7 +217,8 @@ impl VideoPlayback {
         self.next_frame_for_generation(None)
     }
 
-    /// Returns a frame only when `generation` is still active.
+    /// a frame only while `generation` is still active - lets a task keep
+    /// pulling frames without risking that they belong to a dead video.
     pub fn next_frame_in_generation(&self, generation: u64) -> Option<VideoFrame> {
         self.next_frame_for_generation(Some(generation))
     }
@@ -208,6 +237,7 @@ impl VideoPlayback {
         take_due_frame(scheduler, &mut pending, || decoder.next_frame())
     }
 
+    /// polls for the first frame, same 5ms nap as `prepare`.
     pub fn wait_first_frame(&self, timeout: Duration) -> Option<VideoFrame> {
         let deadline = Instant::now() + timeout;
         loop {
@@ -222,6 +252,8 @@ impl VideoPlayback {
         }
     }
 
+    /// how long until the buffered frame should go on screen. none when
+    /// there's no pending frame - nothing to schedule then.
     pub fn time_until_next_frame(&self) -> Option<Duration> {
         self.time_until_next_frame_for_generation(None)
     }
@@ -276,9 +308,13 @@ impl VideoPlayback {
     }
 
     pub fn is_playing(&self) -> bool {
+        // a decoder is the thing that makes playback "exist"; scheduler and
+        // pending frame come and go around it.
         self.lock_decoder().is_some()
     }
 
+    // a poisoned lock means some other thread panicked while holding it.
+    // recovering is deliberate: the daemon shouldn't die with the wallpaper.
     fn lock_decoder(&self) -> std::sync::MutexGuard<'_, Option<VideoDecoder>> {
         self.decoder.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -292,6 +328,10 @@ impl VideoPlayback {
     }
 }
 
+/// picks the frame to hand to the renderer: the newest one that's due, while
+/// keeping the first not-yet-due frame buffered. late frames are skipped on
+/// purpose - showing them all would make playback drift behind instead of
+/// catching up.
 fn take_due_frame(
     scheduler: &mut FrameScheduler,
     pending: &mut Option<VideoFrame>,
@@ -345,6 +385,7 @@ mod tests {
 
     #[test]
     fn retains_future_frame_until_due() {
+        // a frame ahead of its time must stay buffered, not be dropped...
         let mut scheduler = FrameScheduler::new(Duration::from_secs(1));
         let mut pending = None;
         let mut frames = VecDeque::from([frame(0), frame(100)]);
@@ -376,6 +417,8 @@ mod tests {
 
     #[test]
     fn selects_latest_due_frame() {
+        // ...and when several frames are late, the newest one wins so we
+        // don't play the backlog in slow motion.
         let mut scheduler = FrameScheduler::new(Duration::from_secs(1));
         scheduler.seek(Duration::from_millis(50)).unwrap();
         let mut pending = None;

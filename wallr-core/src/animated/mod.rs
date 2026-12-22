@@ -1,10 +1,10 @@
-//! Animated wallpaper (GIF) streaming and playback timing.
+//! animated wallpaper (gif) streaming and playback timing.
 //!
-//! The daemon parses the GIF header blocks once to learn frame delays and
+//! the daemon parses the gif header blocks once to learn frame delays and
 //! total duration (no pixel decode), then decodes frames on demand with the
-//! fast `gif` crate. Recently displayed frames are cached in memory, raw
+//! fast `gif` crate. recently displayed frames are cached in memory, raw
 //! when they fit the budget and zstd-compressed otherwise, up to
-//! [`CACHE_BUDGET`]. Larger animations stream the uncached tail on demand so
+//! [`CACHE_BUDGET`]. larger animations stream the uncached tail on demand so
 //! peak RSS stays bounded and the cache drops entirely with the wallpaper.
 
 use std::path::Path;
@@ -12,25 +12,27 @@ use std::time::Duration;
 
 use gif::DisposalMethod;
 
-/// Maximum bytes of decoded frame data kept in RAM. Frames beyond this are
+/// maximum bytes of decoded frame data kept in ram. frames beyond this are
 /// still decoded on demand, but not cached across loop wraps.
-// Keep animated wallpapers bounded: 32 MiB fits roughly 4 full 1080p RGBA
-// frames raw, or ~20-30 photographic GIF frames zstd-compressed. Larger
+// keep animated wallpapers bounded: 32 MiB fits roughly 4 full 1080p RGBA
+// frames raw, or ~20-30 photographic GIF frames zstd-compressed. larger
 // animations stream-decode the uncached tail each loop (a few fps of decode)
 // instead of retaining 100+ MiB that can never be returned to the idle
 // baseline after the wallpaper is replaced.
 const CACHE_BUDGET: usize = 32 * 1024 * 1024;
+// decode working set: canvas + scratch + one decoded frame (3x frame bytes),
+// enforced in `gif_allocation_sizes`.
 const MAX_GIF_WORKING_SET: usize = 512 * 1024 * 1024;
-/// Maximum GIF file size accepted before any pixel work. A wallpaper
+/// maximum gif file size accepted before any pixel work. a wallpaper
 /// animation larger than this is almost certainly malformed or hostile, and
 /// reading it whole would defeat the working-set limits below.
 pub const MAX_GIF_INPUT_BYTES: usize = 256 * 1024 * 1024;
-/// Bound the per-frame metadata vector as well as decoded pixels.
+/// bound the per-frame metadata vector as well as decoded pixels.
 pub const MAX_GIF_FRAMES: usize = 100_000;
 
-/// A cached frame: raw RGBA8 or zstd-compressed RGBA8. The whole animation
+/// a cached frame: raw RGBA8 or zstd-compressed RGBA8. the whole animation
 /// uses one representation, chosen at decode time: raw when the full decoded
-/// size fits [`CACHE_BUDGET`] (small wallpapers → memcpy-speed loops),
+/// size fits [`CACHE_BUDGET`] (small wallpapers -> memcpy-speed loops),
 /// zstd otherwise (big wallpapers compress ~30:1 and still fit).
 #[derive(Clone)]
 enum CachedFrame {
@@ -38,13 +40,15 @@ enum CachedFrame {
     Zstd(Vec<u8>),
 }
 
-/// Streaming GIF decoder over an in-memory snapshot. The snapshot is
-/// reference-counted so loop restarts re-decode from RAM instead of
+/// streaming gif decoder over an in-memory snapshot. the snapshot is
+/// reference-counted so loop restarts re-decode from ram instead of
 /// re-opening and re-reading the file on every animation wrap.
 struct GifReader {
     decoder: gif::Decoder<std::io::BufReader<std::io::Cursor<std::sync::Arc<[u8]>>>>,
 }
 
+/// one decoded gif frame: its rectangle within the logical screen. `rgba` is
+/// the rectangle's own pixels, not the composited canvas.
 struct DecodedFrame {
     left: u16,
     top: u16,
@@ -62,7 +66,7 @@ impl GifReader {
         Ok(Self { decoder })
     }
 
-    /// Decodes the next frame into RGBA8. Returns `None` on end of stream or
+    /// decodes the next frame into RGBA8. returns `None` on end of stream or
     /// a truncated/corrupt tail (the caller restarts the stream).
     fn next_rgba(&mut self) -> Option<DecodedFrame> {
         match self.decoder.read_next_frame() {
@@ -82,46 +86,52 @@ impl GifReader {
 struct GifInfo {
     width: u32,
     height: u32,
+    // one delay per image descriptor, in stream order.
     delays: Vec<Duration>,
-    /// True when every frame is full-canvas with no transparency, so the
+    /// true when every frame is full-canvas with no transparency, so the
     /// decoder can skip canvas compositing entirely.
     opaque: bool,
 }
 
 pub struct AnimatedImage {
-    /// In-memory snapshot of the GIF file taken at `decode` time. Frame
+    /// in-memory snapshot of the gif file taken at `decode` time. frame
     /// streaming and loop restarts decode from this snapshot: one file read
     /// per wallpaper set instead of one per set plus one per loop wrap, and
     /// a mid-play file replacement can never tear a looping animation.
     bytes: std::sync::Arc<[u8]>,
     pub width: u32,
     pub height: u32,
+    // timeline from the header scan (see scan_gif).
     delays: Vec<Duration>,
     total: Duration,
-    /// Per-frame cached data, `None` when not (yet) cached.
+    /// per-frame cached data, `none` when not (yet) cached.
     cache: Vec<Option<CachedFrame>>,
     cache_bytes: usize,
     reader: Option<GifReader>,
+    /// index of the next frame the streaming decoder will produce.
     next_index: usize,
-    /// Canvas for transparency compositing; also the scratch target for
+    /// canvas for transparency compositing; also the scratch target for
     /// freshly decoded opaque frames.
     canvas: Vec<u8>,
     scratch: Vec<u8>,
-    /// Persistent zstd context, reused across frames (creating one per call
+    /// persistent zstd context, reused across frames (creating one per call
     /// is measurably slower).
     decompressor: zstd::bulk::Decompressor<'static>,
+    // saved canvas rect for frames with disposal method "previous".
     prev_save: Vec<u8>,
+    // flips to false as soon as one non-opaque frame shows up; see decode_next.
     opaque: bool,
+    // one representation for the whole animation, picked at decode time.
     raw_cache: bool,
 }
 
 impl AnimatedImage {
-    /// Parses `path`'s GIF header for timing metadata without decoding any
-    /// pixels. Returns `Ok(None)` when the file is not a GIF so callers can
+    /// parses `path`'s gif header for timing metadata without decoding any
+    /// pixels. returns `Ok(None)` when the file is not a gif so callers can
     /// keep their existing static-image path.
     pub fn decode(path: &Path) -> anyhow::Result<Option<Self>> {
-        // The animation pipeline is currently GIF-specific. Avoid reading
-        // every PNG/JPEG/WebP into a temporary buffer before the normal image
+        // the animation pipeline is currently gif-specific. avoid reading
+        // every png/jpeg/webp into a temporary buffer before the normal image
         // loader reads it again; static wallpaper switches are the hot path.
         let is_gif = path
             .extension()
@@ -140,6 +150,8 @@ impl AnimatedImage {
         );
         let mut bytes = Vec::with_capacity(metadata.len() as usize);
         {
+            // read one byte past the limit so a file that grows between
+            // stat and read is caught by the re-check below.
             use std::io::Read;
             let file = std::fs::File::open(path)?;
             file.take((MAX_GIF_INPUT_BYTES + 1) as u64)
@@ -159,6 +171,8 @@ impl AnimatedImage {
             return Ok(None);
         }
         let total = info.delays.iter().copied().sum();
+        // raw_size is what caching every frame uncompressed would cost; if
+        // that fits the budget we never pay for compression.
         let (pixels, raw_size) = gif_allocation_sizes(info.width, info.height, info.delays.len())?;
         let frame_count = info.delays.len();
         let raw_cache = raw_size <= CACHE_BUDGET;
@@ -189,14 +203,16 @@ impl AnimatedImage {
     }
 
     fn restart(&mut self) {
+        // rewind the streaming decoder and wipe all compositing state; the
+        // snapshot bytes are still there, so this is cheap.
         self.reader = GifReader::open_bytes(self.bytes.clone()).ok();
         self.next_index = 0;
         self.canvas.fill(0);
         self.prev_save.clear();
     }
 
-    /// Decodes the next frame, compositing it onto the canvas and caching it.
-    /// Returns `false` at end of stream / on error.
+    /// decodes the next frame, compositing it onto the canvas and caching it.
+    /// returns `false` at end of stream / on error.
     fn decode_next(&mut self) -> bool {
         let index = self.next_index;
         let Some(reader) = self.reader.as_mut() else {
@@ -211,9 +227,9 @@ impl AnimatedImage {
         let left = f.left as usize;
         let top = f.top as usize;
 
-        // The GIF crate decodes a frame's rectangle, but the compositor and
+        // the gif crate decodes a frame's rectangle, but the compositor and
         // canvas indexing below assume the rectangle is inside the logical
-        // screen. Validate before any slicing: a malformed file must fail
+        // screen. validate before any slicing: a malformed file must fail
         // safely instead of panicking the daemon.
         let Some(right) = left.checked_add(fw) else {
             return false;
@@ -228,15 +244,16 @@ impl AnimatedImage {
         let full_canvas =
             left == 0 && top == 0 && fw == w && fh == h && f.rgba.len() == self.canvas.len();
         if self.opaque && full_canvas {
+            // fast path: nothing to blend, the frame *is* the canvas.
             self.canvas.copy_from_slice(&f.rgba);
         } else {
             if self.opaque {
-                // The scan advertised an opaque full-canvas stream, but the
-                // decoder produced something else. Fall back to compositing
+                // the scan advertised an opaque full-canvas stream, but the
+                // decoder produced something else. fall back to compositing
                 // for the rest of this animation.
                 self.opaque = false;
             }
-            // Transparency compositing: the frame's rect is blended onto the
+            // transparency compositing: the frame's rect is blended onto the
             // persistent canvas, then the disposal method is applied.
             if f.dispose == DisposalMethod::Previous {
                 let need = fw * fh * 4;
@@ -255,6 +272,8 @@ impl AnimatedImage {
                 let dst = ((top + y) * w + left) * 4;
                 for px in 0..fw {
                     let si = px * 4;
+                    // alpha 0 means "leave what's underneath" - gif has no
+                    // partial alpha, only on/off.
                     if src[si + 3] != 0 {
                         let di = dst + si;
                         self.canvas[di..di + 4].copy_from_slice(&src[si..si + 4]);
@@ -262,8 +281,9 @@ impl AnimatedImage {
                 }
             }
 
-            // Cache the fully composited frame before applying disposal, which
-            // prepares the canvas for the next frame rather than this one.
+            // cache the fully composited frame before applying disposal,
+            // which prepares the canvas for the *next* frame rather than this
+            // one.
             let raw_len = self.canvas.len();
             if index < self.cache.len() && self.cache[index].is_none() {
                 if self.raw_cache {
@@ -281,12 +301,14 @@ impl AnimatedImage {
 
             match f.dispose {
                 DisposalMethod::Background => {
+                    // clear the rect to transparent before the next frame.
                     for y in 0..fh {
                         let dst = ((top + y) * w + left) * 4;
                         self.canvas[dst..dst + fw * 4].fill(0);
                     }
                 }
                 DisposalMethod::Previous => {
+                    // put back what was under the rect, saved above.
                     for y in 0..fh {
                         let dst = ((top + y) * w + left) * 4;
                         self.canvas[dst..dst + fw * 4]
@@ -301,27 +323,29 @@ impl AnimatedImage {
         true
     }
 
-    /// Ensure `index` is decoded, advancing the streaming decoder as needed.
-    /// Frames already in the cache are skipped without re-decoding.
-    /// Restarts from frame 0 on loop wrap or end of stream.
+    /// ensure `index` is decoded, advancing the streaming decoder as needed.
+    /// frames already in the cache are skipped without re-decoding.
+    /// restarts from frame 0 on loop wrap or end of stream.
     fn ensure_upto(&mut self, index: usize) {
+        // going backwards means the playhead wrapped; the decoder can't rewind
+        // in place, so start over.
         if index < self.next_index {
             self.restart();
         }
         let mut guard = 0;
         while self.next_index <= index {
-            // Do not skip cached frames without consuming the decoder: the
+            // do not skip cached frames without consuming the decoder: the
             // decoded stream position and `next_index` must stay in lockstep.
-            // Otherwise a later uncached tail frame is stored under the wrong
-            // index after a loop wrap. Re-decoding a cached prefix still uses
+            // otherwise a later uncached tail frame is stored under the wrong
+            // index after a loop wrap. re-decoding a cached prefix still uses
             // the same cache entry (decode_next only inserts when absent).
             let before = self.next_index;
             if !self.decode_next() {
-                // End of stream while seeking forward: restart from 0.
+                // end of stream while seeking forward: restart from 0.
                 self.restart();
             }
             guard += 1;
-            // Safety valve against truncated streams that never progress.
+            // safety valve against truncated streams that never progress.
             if self.next_index == before || guard > self.delays.len() + 1 {
                 break;
             }
@@ -335,6 +359,8 @@ impl AnimatedImage {
     }
 
     pub fn frame_at(&mut self, index: usize) -> &[u8] {
+        // callers compute the index from elapsed time and can overshoot by
+        // one at the end of the last delay - clamp instead of failing.
         let index = index.min(self.delays.len().saturating_sub(1));
         self.ensure_upto(index);
         match self.cache.get(index) {
@@ -348,6 +374,8 @@ impl AnimatedImage {
                 if used == size {
                     return &self.scratch[..used];
                 }
+                // decompression failed or was short: the canvas holds the
+                // last decoded frame, which is better than nothing.
                 return &self.canvas;
             }
             _ => {}
@@ -355,9 +383,9 @@ impl AnimatedImage {
         &self.canvas
     }
 
-    /// Decompresses the frame at `index` directly into `out` (which must be
+    /// decompresses the frame at `index` directly into `out` (which must be
     /// exactly `width * height * 4` bytes), skipping the shared scratch
-    /// buffer. Returns `false` when the frame is not cached yet.
+    /// buffer. returns `false` when the frame is not cached yet.
     pub fn decompress_into(&mut self, index: usize, out: &mut [u8]) -> bool {
         let index = index.min(self.delays.len().saturating_sub(1));
         self.ensure_upto(index);
@@ -375,8 +403,9 @@ impl AnimatedImage {
         }
     }
 
-    /// Index of the frame to display at `elapsed` time, looping forever.
+    /// index of the frame to display at `elapsed` time, looping forever.
     pub fn frame_index_at(&self, elapsed: Duration) -> usize {
+        // max(1) so a zero-duration animation doesn't divide by zero.
         let total_ms = self.total.as_millis().max(1);
         let mut t = elapsed.as_millis() % total_ms;
         for (i, delay) in self.delays.iter().enumerate() {
@@ -389,7 +418,7 @@ impl AnimatedImage {
         self.delays.len() - 1
     }
 
-    /// Cumulative time at which frame `index` begins. For `index == len` this
+    /// cumulative time at which frame `index` begins. for `index == len` this
     /// equals the total duration (the next wrap back to frame 0).
     pub fn frame_start(&self, index: usize) -> Duration {
         self.delays.iter().take(index).copied().sum()
@@ -399,6 +428,7 @@ impl AnimatedImage {
         self.delays.len()
     }
 
+    // cache stats for the info command.
     pub fn cache_bytes(&self) -> usize {
         self.cache_bytes
     }
@@ -427,6 +457,8 @@ fn gif_allocation_sizes(
     height: u32,
     frame_count: usize,
 ) -> anyhow::Result<(usize, usize)> {
+    // returns (canvas pixels, what caching every frame raw would cost).
+    // everything here is a limit check before we allocate anything.
     anyhow::ensure!(width > 0 && height > 0, "GIF logical screen is empty");
     anyhow::ensure!(
         frame_count <= MAX_GIF_FRAMES,
@@ -448,8 +480,10 @@ fn gif_allocation_sizes(
     Ok((pixels, frame_bytes.saturating_mul(frame_count)))
 }
 
-/// Parses GIF header blocks (screen descriptor, graphic control extensions,
+/// parses gif header blocks (screen descriptor, graphic control extensions,
 /// image descriptors) without decoding pixel data, returning the timeline.
+/// this is a hand-rolled walker because the gif crate wants to decode as it
+/// reads, and we only want delays here.
 fn scan_gif(bytes: &[u8]) -> anyhow::Result<Option<GifInfo>> {
     if bytes.len() < 13 || &bytes[0..3] != b"GIF" {
         return Ok(None);
@@ -461,6 +495,7 @@ fn scan_gif(bytes: &[u8]) -> anyhow::Result<Option<GifInfo>> {
         "GIF logical screen dimensions are zero"
     );
     let packed = bytes[10];
+    // global color table, if the flag is set: 3 bytes per color, 2^((n&7)+1) colors.
     let gct_size = if packed & 0x80 != 0 {
         3usize * (1usize << ((packed & 0x07) + 1))
     } else {
@@ -477,8 +512,8 @@ fn scan_gif(bytes: &[u8]) -> anyhow::Result<Option<GifInfo>> {
     let mut delays = Vec::new();
     let mut opaque = true;
     let mut frame_count = 0usize;
-    // A Graphic Control Extension applies to the next image descriptor.
-    // Multiple GCEs can legally precede one image; the last one wins, and a
+    // a graphic control extension applies to the next image descriptor.
+    // multiple GCEs can legally precede one image; the last one wins, and a
     // trailing GCE without an image must not create a phantom frame.
     let mut pending_delay: Option<Duration> = None;
     let mut pending_transparency = false;
@@ -487,7 +522,7 @@ fn scan_gif(bytes: &[u8]) -> anyhow::Result<Option<GifInfo>> {
         match bytes[pos] {
             0x3B => break, // trailer
             0x2C => {
-                // Image descriptor: left, top, w, h (u16 each), packed byte.
+                // image descriptor: left, top, w, h (u16 each), packed byte.
                 if pos + 10 > bytes.len() {
                     break;
                 }
@@ -511,6 +546,8 @@ fn scan_gif(bytes: &[u8]) -> anyhow::Result<Option<GifInfo>> {
                 }
                 pos += 1; // LZW minimum code size
                 pos = skip_sub_blocks(bytes, pos);
+                // anything less than a full opaque canvas means the decoder
+                // will have to composite.
                 if left != 0 || top != 0 || iw != width || ih != height {
                     opaque = false;
                 }
@@ -526,7 +563,7 @@ fn scan_gif(bytes: &[u8]) -> anyhow::Result<Option<GifInfo>> {
                 pending_transparency = false;
             }
             0x21 => {
-                // Extension: 0xF9 = graphic control extension (delay).
+                // extension: 0xF9 = graphic control extension (delay).
                 if pos + 2 > bytes.len() {
                     break;
                 }
@@ -543,6 +580,9 @@ fn scan_gif(bytes: &[u8]) -> anyhow::Result<Option<GifInfo>> {
                     );
                     let gce_packed = bytes[pos + 3];
                     let centis = u16::from_le_bytes([bytes[pos + 4], bytes[pos + 5]]);
+                    // centiseconds, except 0 which really means "as fast as
+                    // possible". clamped so a broken header can't spin the
+                    // playhead or freeze it for minutes.
                     let millis = if centis == 0 { 20 } else { centis as u64 * 10 };
                     pending_delay = Some(
                         Duration::from_millis(millis)
@@ -574,9 +614,10 @@ fn scan_gif(bytes: &[u8]) -> anyhow::Result<Option<GifInfo>> {
     }))
 }
 
-/// Skips a run of length-prefixed data sub-blocks; returns the position after
+/// skips a run of length-prefixed data sub-blocks; returns the position after
 /// the terminating zero-length block.
 fn skip_sub_blocks(bytes: &[u8], mut pos: usize) -> usize {
+    // past the end counts as "done" - a truncated file just yields what it has.
     loop {
         if pos >= bytes.len() {
             return bytes.len();
@@ -628,6 +669,7 @@ mod tests {
 
     #[test]
     fn frame_index_tracks_delays() {
+        // boundaries: the 100ms frame owns [0, 100), the next starts exactly at 100.
         let anim = anim_with(delays());
         assert_eq!(anim.frame_index_at(Duration::ZERO), 0);
         assert_eq!(anim.frame_index_at(Duration::from_millis(99)), 0);
@@ -747,6 +789,9 @@ mod tests {
 
     #[test]
     fn uncached_tail_after_loop_wrap_uses_the_right_frames() {
+        // force the zstd path, drop all but frame 0 from the cache, wrap the
+        // stream and check frame 2 still decodes to the right pixels. this is
+        // the case where a desynced decoder would hand back the wrong frame.
         let temporary = tempfile::tempdir().unwrap();
         let path = temporary.path().join("animation.gif");
         std::fs::write(&path, encoded_gif(3)).unwrap();

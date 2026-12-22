@@ -1,3 +1,3 @@
 # cli
 
-See the [cli reference](cli-reference.md) for client and daemon commands.
+see the [cli reference](cli-reference.md) for client and daemon commands.

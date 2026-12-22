@@ -1,6 +1,6 @@
 //! # wallr-core
 //!
-//! Core library for Wallr - a native, GPU-accelerated Wayland wallpaper engine.
+//! Core library for wallr - a native, GPU-accelerated Wayland wallpaper engine.
 
 // `wgpu-core`'s internal types (`Hub`/`Registry`/…) are deep enough to trip
 // rustc's `recursion_depth_exceeding_limit` future-compat lint whenever a
@@ -17,7 +17,9 @@ pub mod animated;
 pub mod animation;
 pub mod config;
 pub mod daemon;
+pub mod history;
 pub mod ipc;
+pub mod mask;
 pub mod renderer;
 pub mod shader;
 pub mod theme;

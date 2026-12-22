@@ -8,16 +8,18 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 #[cfg(unix)]
 use libc;
 
-/// Upper bound for a theme provider run. A provider that hangs must not pin
+/// upper bound for a theme provider run. a provider that hangs must not pin
 /// a daemon blocking thread forever.
 const THEME_TIMEOUT: Duration = Duration::from_secs(120);
-/// Upper bound for a user hook. Hooks commonly launch desktop utilities, so
+/// upper bound for a user hook. hooks commonly launch desktop utilities, so
 /// allow more than a provider but still bound the run.
 const HOOK_TIMEOUT: Duration = Duration::from_secs(60);
-/// Reload helpers should return quickly; a stuck `pkill`/shell is ignored
+/// reload helpers should return quickly; a stuck `pkill`/shell is ignored
 /// after this deadline.
 const RELOAD_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// failures that come from running external processes - not from a bad image,
+/// which the caller handles by falling back to the original path.
 #[derive(Debug, thiserror::Error)]
 pub enum ThemeError {
     #[error("failed to spawn theme provider: {0}")]
@@ -28,11 +30,15 @@ pub enum ThemeError {
     Timeout(Duration, String),
 }
 
+/// runs the configured provider on the wallpaper. a disabled matugen or the
+/// `none` provider is a no-op, not an error.
 pub fn dispatch_theme(
     provider: &ThemeProvider,
     image_path: &Path,
     matugen_config: &MatugenConfig,
 ) -> Result<(), ThemeError> {
+    // videos and gifs get their first frame extracted; everything else is
+    // handed over as-is. a failed extraction falls back to the original path.
     let effective_path = resolve_theme_image(image_path);
     let effective_ref: &Path = effective_path.as_deref().unwrap_or(image_path);
     match provider {
@@ -44,12 +50,12 @@ pub fn dispatch_theme(
     }
 }
 
-/// Returns a static image suitable for theme providers.
+/// returns a static image suitable for theme providers.
 ///
-/// Video files (`mp4`, `webm`, `mkv`, `mov`, `avi`, `m4v`) and GIFs cannot be
-/// consumed directly by `matugen`/`wallust`/`pywal`. We extract the first
-/// frame to a cached PNG under `~/.cache/wallr/theme/` (hashed on source path
-/// + mtime) and return that path. On any error we log and fall back to the
+/// video files (`mp4`, `webm`, `mkv`, `mov`, `avi`, `m4v`) and gifs cannot be
+/// consumed directly by `matugen`/`wallust`/`pywal`. we extract the first
+/// frame to a cached png under `~/.cache/wallr/theme/` (hashed on source path
+/// + mtime) and return that path. on any error we log and fall back to the
 /// original path so wallpaper setting still succeeds.
 #[allow(clippy::doc_markdown, clippy::doc_lazy_continuation)]
 fn resolve_theme_image(image_path: &Path) -> Option<PathBuf> {
@@ -86,7 +92,7 @@ fn resolve_theme_image(image_path: &Path) -> Option<PathBuf> {
 
     let dest = cache_dir.join(format!("{key}.png"));
 
-    // Reuse cached frame if it is newer than the source.
+    // reuse cached frame if it is newer than the source.
     if dest.exists() {
         if let (Ok(dest_meta), Ok(src_meta)) = (fs::metadata(&dest), fs::metadata(image_path)) {
             if let (Ok(dest_mtime), Ok(src_mtime)) = (dest_meta.modified(), src_meta.modified()) {
@@ -95,6 +101,8 @@ fn resolve_theme_image(image_path: &Path) -> Option<PathBuf> {
                     return Some(dest);
                 }
             } else {
+                // can't compare mtimes: trust the cached frame rather than
+                // paying to extract it again.
                 return Some(dest);
             }
         } else {
@@ -135,10 +143,12 @@ fn theme_cache_key(path: &Path) -> Result<String, String> {
         .map_err(|e| e.to_string())?
         .as_nanos();
     let mut hasher = Sha256::new();
-    // Hash the OS string bytes rather than lossy UTF-8: distinct non-UTF-8
+    // hash the os string bytes rather than lossy utf-8: distinct non-utf-8
     // paths must not share a cache entry.
     hasher.update(path.as_os_str().as_encoded_bytes());
     hasher.update(b"\0");
+    // nanoseconds, not seconds - two rewrites within the same second must
+    // still invalidate the cached frame (there's a test for that).
     hasher.update(nanos.to_le_bytes());
     hasher.update(b"\0");
     hasher.update(meta.len().to_le_bytes());
@@ -146,6 +156,8 @@ fn theme_cache_key(path: &Path) -> Result<String, String> {
 }
 
 fn extract_gif_first_frame(path: &Path, dest: &Path) -> Result<(), String> {
+    // decode limits before image::open gets a chance to allocate: a 256 MiB
+    // gif can expand to many gigabytes of pixels.
     const MAX_THEME_GIF_BYTES: u64 = 256 * 1024 * 1024;
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
     if meta.len() > MAX_THEME_GIF_BYTES {
@@ -185,6 +197,8 @@ fn extract_gif_first_frame(path: &Path, dest: &Path) -> Result<(), String> {
 fn extract_video_first_frame(path: &Path, dest: &Path) -> Result<(), String> {
     use ffmpeg_next as ffmpeg;
 
+    // software decoding on purpose: this runs once per wallpaper change and
+    // the hw negotiation in the video module would be overkill here.
     ffmpeg::init().map_err(|e| format!("ffmpeg init failed: {e}"))?;
 
     let mut ictx = ffmpeg::format::input(path).map_err(|e| format!("open input: {e}"))?;
@@ -202,7 +216,7 @@ fn extract_video_first_frame(path: &Path, dest: &Path) -> Result<(), String> {
     let mut rgb = ffmpeg::frame::Video::empty();
     let mut scaler: Option<ffmpeg::software::scaling::context::Context> = None;
 
-    // Try to decode the first decodable frame
+    // try to decode the first decodable frame
     let mut found = false;
     let mut packed: Vec<u8> = Vec::new();
     let mut out_w: u32 = 0;
@@ -226,7 +240,7 @@ fn extract_video_first_frame(path: &Path, dest: &Path) -> Result<(), String> {
     }
 
     if !found {
-        // Flush decoder and try drained frames (e.g. single-frame video)
+        // flush decoder and try drained frames (e.g. single-frame video)
         let _ = decoder.send_eof();
         if decoder.receive_frame(&mut frame).is_ok() {
             let (w, h, data) = convert_frame_to_rgb24(&mut frame, &mut rgb, &mut scaler)?;
@@ -261,6 +275,8 @@ fn convert_frame_to_rgb24(
     scaler: &mut Option<ffmpeg_next::software::scaling::context::Context>,
 ) -> Result<(u32, u32, Vec<u8>), String> {
     use ffmpeg_next as ffmpeg;
+    // 4096x4096 is ~50 MiB as rgb24 - more than enough for any wallpaper
+    // still, and a hard stop on absurd inputs.
     const MAX_THEME_FRAME_PIXELS: u64 = 4096 * 4096;
     let w = frame.width();
     let h = frame.height();
@@ -274,6 +290,8 @@ fn convert_frame_to_rgb24(
         ));
     }
     let fmt = frame.format();
+    // the scaler caches its input description, so rebuild it only when the
+    // format or size actually changed.
     if scaler.is_none()
         || scaler
             .as_ref()
@@ -300,6 +318,7 @@ fn convert_frame_to_rgb24(
         .map_err(|e| format!("scaler run: {e}"))?;
 
     let stride = rgb.stride(0);
+    // ffmpeg rows are padded to the stride; pack them tight for the png.
     let row_bytes = (w as usize)
         .checked_mul(3)
         .ok_or_else(|| "theme frame width overflow".to_string())?;
@@ -322,6 +341,7 @@ fn convert_frame_to_rgb24(
 
 fn run_matugen(image_path: &Path, config: &MatugenConfig) -> Result<(), ThemeError> {
     let mut cmd = Command::new("matugen");
+    // matugen is chatty and we have nowhere sensible to show its output.
     cmd.arg("image")
         .arg(image_path)
         .arg("--mode")
@@ -335,6 +355,7 @@ fn run_matugen(image_path: &Path, config: &MatugenConfig) -> Result<(), ThemeErr
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
+    // user args go last so they sit after our defaults.
     for arg in &config.args {
         cmd.arg(arg);
     }
@@ -350,7 +371,7 @@ fn run_matugen(image_path: &Path, config: &MatugenConfig) -> Result<(), ThemeErr
             ));
         }
     } else {
-        // `Child` does not reap on drop. A daemon is long-lived, so spawn a
+        // `child` does not reap on drop. a daemon is long-lived, so spawn a
         // small reaper thread instead of accumulating zombie processes.
         std::thread::spawn(move || reap_with_timeout(&mut child, THEME_TIMEOUT));
     }
@@ -396,6 +417,8 @@ fn run_pywal(image_path: &Path) -> Result<(), ThemeError> {
     Ok(())
 }
 
+// PATH lookup via which, rather than exec'ing the provider itself - some of
+// them do real work on startup. `none` always counts as available.
 pub fn check_provider_available(provider: &ThemeProvider) -> bool {
     let binary = match provider {
         ThemeProvider::Matugen => "matugen",
@@ -413,6 +436,10 @@ pub fn check_provider_available(provider: &ThemeProvider) -> bool {
         .unwrap_or(false)
 }
 
+/// best-effort: if our parent process is matugen, a matugen hook that sets a
+/// wallpaper would set off another matugen run, forever. only a warning,
+/// since the parent can legitimately be anything. linux-only in practice -
+/// without /proc this quietly returns none.
 pub fn detect_matugen_loop_risk() -> Option<String> {
     if let Ok(status) = fs::read_to_string("/proc/self/status")
         && let Some(ppid_line) = status.lines().find(|l| l.starts_with("PPid:"))
@@ -428,7 +455,9 @@ pub fn detect_matugen_loop_risk() -> Option<String> {
     None
 }
 
-/// Runs hook commands sequentially. User hooks output is preserved.
+/// runs hook commands sequentially. user hooks output is preserved. the first
+/// failing hook stops the rest - a hook that failed usually means the thing
+/// the next hook would have touched doesn't exist.
 pub fn run_hooks(hooks: &[String]) -> Result<(), ThemeError> {
     for hook in hooks {
         let mut command = Command::new("sh");
@@ -446,9 +475,12 @@ pub fn run_hooks(hooks: &[String]) -> Result<(), ThemeError> {
     Ok(())
 }
 
-/// Runs reload commands, via shell or pkill quietly (swallows failure if app isn't running).
+/// runs reload commands, via shell or pkill quietly (swallows failure if app isn't running).
 pub fn run_reload_list(commands: &[String]) -> Result<(), ThemeError> {
     for cmd in commands {
+        // a bare word is treated as a process name and gets SIGUSR2 (the
+        // usual "reload your config" signal); anything with a space is run
+        // through sh.
         let mut command = if cmd.contains(' ') {
             let mut command = Command::new("sh");
             command.arg("-c").arg(cmd);
@@ -459,6 +491,8 @@ pub fn run_reload_list(commands: &[String]) -> Result<(), ThemeError> {
             command
         };
         command.stdout(Stdio::null()).stderr(Stdio::null());
+        // reload is best-effort: an app that isn't running is not an error,
+        // so the result is dropped on purpose.
         if let Ok(mut child) = command.spawn() {
             let _ = wait_with_timeout(&mut child, RELOAD_TIMEOUT, cmd);
         }
@@ -472,7 +506,7 @@ fn wait_with_timeout(
     label: &str,
 ) -> Result<ExitStatus, ThemeError> {
     let started = Instant::now();
-    // Put the child in its own process group so descendants (sh -c, matugen's
+    // put the child in its own process group so descendants (sh -c, matugen's
     // subprocesses, etc.) are terminated alongside it on timeout instead of
     // orphaning into the daemon's session.
     #[cfg(unix)]
@@ -482,17 +516,20 @@ fn wait_with_timeout(
             libc::setpgid(child.id() as i32, child.id() as i32);
         }
     }
+    // poll rather than wait: wait() would block forever on a hung child, and
+    // the whole point here is the deadline.
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Ok(status),
             Ok(None) if started.elapsed() >= timeout => {
                 #[cfg(unix)]
                 {
-                    // Kill the whole process group so descendants cannot survive.
+                    // kill the whole process group so descendants cannot survive.
                     unsafe {
                         libc::killpg(child.id() as i32, libc::SIGKILL);
                     }
                 }
+                // then reap the direct child so no zombie is left behind.
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(ThemeError::Timeout(timeout, label.to_string()));
@@ -504,6 +541,7 @@ fn wait_with_timeout(
 }
 
 fn reap_with_timeout(child: &mut Child, timeout: Duration) {
+    // runs on its own thread purely to wait() on a detached child.
     let _ = wait_with_timeout(child, timeout, "detached theme provider");
 }
 
@@ -564,6 +602,7 @@ mod tests {
 
     #[test]
     fn animated_wallpapers_resolve_to_cached_theme_frames() {
+        // a 1x1 gif is the smallest thing a provider could possibly eat.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("animated.gif");
         let mut bytes = Vec::new();
@@ -584,6 +623,8 @@ mod tests {
 
     #[test]
     fn hung_commands_are_killed_and_reported() {
+        // a 5s sleeper with a 50ms timeout must come back fast with a
+        // Timeout, not block for five seconds.
         let mut child = Command::new("sh").arg("-c").arg("sleep 5").spawn().unwrap();
         let started = Instant::now();
         let result = wait_with_timeout(&mut child, Duration::from_millis(50), "test");

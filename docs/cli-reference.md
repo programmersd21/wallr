@@ -1,6 +1,6 @@
 # cli reference
 
-`wallr` is the client. `wallr-daemon` is the wayland service. Both binaries
+`wallr` is the client. `wallr-daemon` is the wayland service. both binaries
 are installed by `cargo install wallr` and included in release archives.
 
 ```sh
@@ -9,7 +9,7 @@ wallr set --help
 wallr-daemon --help
 ```
 
-Help is colored in interactive terminals. Command descriptions and status
+help is colored in interactive terminals. command descriptions and status
 labels use lowercase text; paths and configuration values keep their spelling.
 
 ## client commands
@@ -22,13 +22,16 @@ labels use lowercase text; paths and configuration values keep their spelling.
 | `wallr config set <key> <value>` | update a configuration value |
 | `wallr config path` | print the active configuration path |
 | `wallr reload` | reload configuration and run reload commands |
+| `wallr history` | list recent wallpapers by output |
+| `wallr history restore <index>` | restore a saved wallpaper |
+| `wallr history clear` | clear saved wallpaper paths |
 | `wallr monitor list` | list connected outputs |
 | `wallr monitor current` | show the first output in deterministic order |
 | `wallr ipc <command>` | control playback or query daemon state |
 | `wallr quit` | stop the daemon |
 | `wallr daemon` | start the daemon in the foreground |
 
-Client options:
+client options:
 
 | option | purpose |
 |:--|:--|
@@ -61,20 +64,20 @@ wallr set <path> [options]
 | `--frequency`, `--amplitude` | set wave parameters |
 | `--softness <value>` | set wipe-edge softness |
 
-Use `-` as the path to read an image from standard input. Input is limited to
-256 MiB. See the [transition reference](effects-reference.md) for effect names
+use `-` as the path to read an image from standard input. input is limited to
+256 mib. see the [transition reference](effects-reference.md) for effect names
 and behavior.
 
 ## daemon
 
-`wallr daemon` starts `wallr-daemon` and waits for it to exit. For direct use:
+`wallr daemon` starts `wallr-daemon` and waits for it to exit. for direct use:
 
 ```sh
 wallr-daemon [-c <path>] [--max-fps <fps>] [-v | -vv] [-q]
 ```
 
 `--max-fps` accepts 1 to 240. `-v` enables debug logs; `-vv` enables trace
-logs. Without verbosity, the daemon is quiet. `--quiet` limits output to
+logs. without verbosity, the daemon is quiet. `--quiet` limits output to
 errors. `-c, --config` selects a configuration file; `-h, --help` and
 `-V, --version` show daemon help and version. `wallr set` starts it when
 `daemon.auto_start` is enabled.
@@ -91,5 +94,18 @@ errors. `-c, --config` selects a configuration file; `-h, --help` and
 | `blank` / `restore` | blank an output or restore its wallpaper |
 | `stop` | stop the daemon |
 
-Use `--monitor <output>` on playback commands to target one output. Without
+use `--monitor <output>` on playback commands to target one output. without
 it, supported playback commands apply to all outputs.
+
+## history
+
+```sh
+wallr history [--limit <count>] [--monitor <output>]
+wallr history restore <index> [--monitor <output>] [transition options]
+wallr history clear [--monitor <output>]
+```
+
+history is stored separately for each output. index `1` is the newest entry.
+without `--monitor`, restore chooses the output with the newest history entry.
+`history.limit` in the configuration controls how many entries are retained
+for each output. a missing wallpaper file cannot be restored.

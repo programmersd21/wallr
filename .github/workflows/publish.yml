@@ -6,7 +6,7 @@ on:
       version:
         description: 'Workspace version to publish'
         required: true
-        default: '0.8.12'
+        default: '0.9.0'
         type: string
 
 permissions:

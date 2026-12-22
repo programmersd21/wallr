@@ -1,18 +1,22 @@
 use serde::{Deserialize, Serialize};
 
-/// Maximum IPC request size. Prevents unbounded allocations from malformed
-/// or malicious clients. 64 KiB is far above any legitimate command
-/// (a path + effect params is typically < 2 KiB).
+/// max ipc request size. without it a malformed or hostile client can make us
+/// allocate unbounded memory. 64 KiB is generous - a real command (a path
+/// plus effect params) usually lands under 2 KiB.
 pub const MAX_IPC_BYTES: usize = 64 * 1024;
-/// Maximum wallpaper path length accepted over IPC.
+/// longest wallpaper path i accept over ipc. linux paths cap out around 4k,
+/// so i keep headroom for deep mount prefixes.
 pub const MAX_IPC_PATH_LEN: usize = 8192;
-/// Maximum monitor name length accepted over IPC.
+/// wayland output names are short ("DP-1", "eDP-1"). 256 bytes is paranoia.
 pub const MAX_MONITOR_LEN: usize = 256;
-/// Maximum transition duration accepted over IPC (60s).
+/// longest transition i'll accept, in ms. a minute is already absurdly long
+/// for a wallpaper fade; past that it's probably a client bug.
 pub const MAX_DURATION_MS: u32 = 60_000;
-/// Maximum requested video presentation rate.
+/// highest presentation rate a client may request for video playback.
 pub const MAX_VIDEO_FPS: u32 = 240;
 
+/// every request a client can send over the socket. internally tagged with
+/// `command` so the wire format reads like `{"command": "pause", ...}`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum IpcCommand {
@@ -69,8 +73,29 @@ pub enum IpcCommand {
         #[serde(default)]
         duration_ms: Option<u32>,
     },
+    HistoryList {
+        #[serde(default)]
+        monitor: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    HistoryRestore {
+        index: usize,
+        #[serde(default)]
+        monitor: Option<String>,
+        #[serde(default)]
+        effect: Option<crate::effect::Effect>,
+        #[serde(default)]
+        duration_ms: Option<u32>,
+    },
+    HistoryClear {
+        #[serde(default)]
+        monitor: Option<String>,
+    },
 }
 
+/// what the daemon sends back for every command. clients print `message`
+/// verbatim, so errors are written for humans.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IpcResponse {
     pub success: bool,
@@ -93,10 +118,13 @@ impl IpcResponse {
     }
 }
 
-/// Validates an IPC command before the daemon acts on it. Returns `Ok(())`
-/// when the command is well-formed, or a human-readable reason when it must
-/// be rejected. This runs before any filesystem, GPU, or theme work.
+/// sanity-checks a command before the daemon does anything with it. ok means
+/// well-formed; the error string is meant to be shown to the user as-is. i run
+/// this before touching the filesystem, the gpu or the theme, so a bad request
+/// can't do damage on its way in.
 pub fn validate_command(cmd: &IpcCommand) -> Result<(), String> {
+    // monitor names come straight off the wire and get matched against
+    // wayland outputs (and written to logs), so keep them short and printable.
     fn check_monitor(monitor: &Option<String>) -> Result<(), String> {
         if let Some(name) = monitor {
             if name.is_empty() {
@@ -115,6 +143,8 @@ pub fn validate_command(cmd: &IpcCommand) -> Result<(), String> {
         Ok(())
     }
 
+    // only the upper bound needs guarding - 0 means "no transition" and is
+    // perfectly valid.
     fn check_duration(duration_ms: &Option<u32>) -> Result<(), String> {
         if let Some(ms) = duration_ms
             && *ms > MAX_DURATION_MS
@@ -126,6 +156,9 @@ pub fn validate_command(cmd: &IpcCommand) -> Result<(), String> {
         Ok(())
     }
 
+    // these numbers end up in shader uniforms. non-finite values don't error
+    // on the gpu, they just render garbage (or nothing), so reject them at the
+    // boundary where the client is still around to be told why.
     fn check_effect(effect: &Option<crate::effect::Effect>) -> Result<(), String> {
         if let Some(effect) = effect {
             for value in effect_param_values(effect) {
@@ -140,6 +173,8 @@ pub fn validate_command(cmd: &IpcCommand) -> Result<(), String> {
         Ok(())
     }
 
+    // a NUL would silently truncate the path once it reaches a C API, so it's
+    // never acceptable.
     fn check_path(path: &str) -> Result<(), String> {
         if path.is_empty() {
             return Err("wallpaper path cannot be empty".to_string());
@@ -205,12 +240,45 @@ pub fn validate_command(cmd: &IpcCommand) -> Result<(), String> {
             check_effect(effect)?;
             Ok(())
         }
+        IpcCommand::HistoryList { monitor, limit } => {
+            check_monitor(monitor)?;
+            if let Some(l) = limit
+                && *l > 10_000
+            {
+                return Err("history limit exceeds 10000".to_string());
+            }
+            Ok(())
+        }
+        IpcCommand::HistoryRestore {
+            index,
+            monitor,
+            effect,
+            duration_ms,
+        } => {
+            if *index == 0 {
+                return Err("history index must be >= 1".to_string());
+            }
+            check_monitor(monitor)?;
+            check_duration(duration_ms)?;
+            check_effect(effect)?;
+            Ok(())
+        }
+        IpcCommand::HistoryClear { monitor } => {
+            check_monitor(monitor)?;
+            Ok(())
+        }
     }
 }
 
+/// flattens an effect into every numeric parameter it carries, so validation
+/// can check them all (finite, in range) without matching on each variant
+/// again. this is deliberately conservative: a param i forget to list here
+/// simply escapes validation.
 fn effect_param_values(effect: &crate::effect::Effect) -> Vec<f32> {
     use crate::effect::{Effect, Origin};
 
+    // only a custom origin carries numbers; the named origins are unit
+    // variants like `Center`.
     fn origin_values(origin: &Origin, values: &mut Vec<f32>) {
         if let Origin::Custom(x, y) = origin {
             values.push(*x);
@@ -227,7 +295,7 @@ fn effect_param_values(effect: &crate::effect::Effect) -> Vec<f32> {
                 values.push(angle);
             }
         }
-        Effect::Slide(_) => {}
+        Effect::Slide(_) => {} // slide carries no numeric params at all
         Effect::Wave(p) => {
             values.extend([p.frequency, p.amplitude]);
             if let Some(angle) = p.angle {
@@ -237,6 +305,19 @@ fn effect_param_values(effect: &crate::effect::Effect) -> Vec<f32> {
         }
         Effect::Grow(p) => origin_values(&p.origin, &mut values),
         Effect::Outer(p) => origin_values(&p.origin, &mut values),
+        Effect::LiquidGlass(p)
+        | Effect::CrossZoom(p)
+        | Effect::RgbGlitch(p)
+        | Effect::LiquidWarp(p)
+        | Effect::LightSweep(p)
+        | Effect::MosaicDissolve(p)
+        | Effect::RippleWipe(p)
+        | Effect::Doorway(p)
+        | Effect::Swirl(p)
+        | Effect::Pixelize(p)
+        | Effect::Tracing(p)
+        | Effect::CharacterTrace(p)
+        | Effect::Colony(p) => values.push(p.intensity),
     }
     values
 }

@@ -7,7 +7,10 @@ use std::path::PathBuf;
 /// transition options for wallpaper changes.
 #[derive(Args, Debug, Clone, Default)]
 pub struct EffectArgs {
-    /// transition effect: fade, wipe, slide, wave, grow, outer (plus aliases:
+    /// transition effect: fade, wipe, slide, wave, grow, outer, liquid_glass,
+    /// cross_zoom, rgb_glitch, liquid_warp, light_sweep, mosaic_dissolve,
+    /// ripple_wipe, doorway, swirl, pixelize, tracing, character_trace, colony
+    /// (plus aliases:
     /// simple, left, right, top, bottom, center, any, random)
     #[arg(short = 'e', long, value_name = "name", value_parser = parse_effect_name)]
     pub effect: Option<String>,
@@ -66,6 +69,8 @@ impl EffectArgs {
         effect
     }
 
+    // an "x,y" origin goes in as a literal pair; anything else is kept as a
+    // preset name for effect.rs to resolve. only one of the two fields is set.
     pub fn to_overrides(&self) -> EffectOverrides {
         let origin = self.origin.as_deref().and_then(parse_origin);
         EffectOverrides {
@@ -86,8 +91,10 @@ impl EffectArgs {
         }
     }
 
-    /// Validate effect arguments before they are turned into an effect.
+    /// validate effect arguments before they are turned into an effect.
     pub fn validate(&self) -> Result<(), String> {
+        // hand-duplicated from `origin_from_preset` in effect.rs - if you add
+        // a preset there, add it here too or it gets rejected as "invalid".
         const ORIGIN_PRESETS: &[&str] = &[
             "top_left",
             "top",
@@ -176,9 +183,9 @@ impl EffectArgs {
     }
 }
 
-/// validate `--effect`. Aliases (left, right, top, bottom, center, any,
-/// random, simple) resolve through the real parser; the error message shows
-/// only the six canonical transitions.
+/// validates `--effect`. aliases (left, right, top, bottom, center, any,
+/// random, simple) resolve through the real parser; the error message lists
+/// only the canonical transitions, since that's the shorter list to explain.
 fn parse_effect_name(s: &str) -> Result<String, String> {
     if crate::effect::effect_from_name(s).is_some() {
         Ok(s.to_string())
@@ -192,6 +199,8 @@ fn parse_effect_name(s: &str) -> Result<String, String> {
 }
 
 /// parse "x,y" into a normalized origin, or none if it's not numeric.
+/// note this clamps instead of rejecting NaN - `validate` is expected to have
+/// run first and to be the one that complains.
 fn parse_origin(s: &str) -> Option<(f32, f32)> {
     let mut parts = s.split(',');
     let x = parts.next()?.trim().parse::<f32>().ok()?;
@@ -199,7 +208,8 @@ fn parse_origin(s: &str) -> Option<(f32, f32)> {
     Some((x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)))
 }
 
-/// parse "x,y" into a direction vector.
+/// parse "x,y" into a direction vector. unlike `parse_origin`, non-finite
+/// values are rejected here rather than clamped.
 fn parse_vec2(s: &str) -> Option<[f32; 2]> {
     let mut parts = s.split(',');
     let x = parts.next()?.trim().parse::<f32>().ok()?;
@@ -213,7 +223,7 @@ fn parse_vec2(s: &str) -> Option<[f32; 2]> {
 /// parse an ipc seek timestamp into milliseconds.
 ///
 /// accepts `SS`, `MM:SS`, or `HH:MM:SS` with optional fractional seconds for
-/// the bare-seconds form. Rejects non-finite, negative, and overflowing input
+/// the bare-seconds form. rejects non-finite, negative, and overflowing input
 /// instead of saturating or wrapping through a cast.
 pub fn parse_timestamp_ms(timestamp: &str) -> Result<u64, String> {
     let timestamp = timestamp.trim();
@@ -233,6 +243,8 @@ pub fn parse_timestamp_ms(timestamp: &str) -> Result<u64, String> {
             values.push(value);
         }
         let seconds = if values.len() == 3 {
+            // minutes/seconds are positions within the next unit, so 60 is
+            // out of range (you write 1:00:00, not 0:60:00).
             if values[1] >= 60 || values[2] >= 60 {
                 return Err("minutes and seconds must be below 60".to_string());
             }
@@ -257,6 +269,7 @@ pub fn parse_timestamp_ms(timestamp: &str) -> Result<u64, String> {
         let seconds: f64 = timestamp
             .parse()
             .map_err(|_| format!("invalid timestamp: {timestamp}"))?;
+        // NaN compares false against everything, so check finiteness first.
         if !seconds.is_finite() || seconds < 0.0 {
             return Err("timestamp must be a finite non-negative number".to_string());
         }
@@ -403,6 +416,20 @@ pub enum Commands {
     /// reload config and restart theme hooks
     Reload,
 
+    /// view, restore, or clear wallpaper history
+    History {
+        /// maximum entries to display per monitor
+        #[arg(short = 'l', long, value_name = "count", default_value_t = 20)]
+        limit: usize,
+
+        /// filter to a specific monitor
+        #[arg(short = 'm', long, value_name = "output")]
+        monitor: Option<String>,
+
+        #[command(subcommand)]
+        subcommand: Option<HistoryCommands>,
+    },
+
     /// query connected outputs
     Monitor {
         #[command(subcommand)]
@@ -442,6 +469,30 @@ pub enum ConfigCommands {
     },
     /// print path to active config file
     Path,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum HistoryCommands {
+    /// restore a wallpaper from history by 1-based index
+    Restore {
+        /// 1-based history index (1 = most recent)
+        #[arg(value_name = "index")]
+        index: usize,
+
+        /// target monitor
+        #[arg(short = 'm', long, value_name = "output")]
+        monitor: Option<String>,
+
+        /// transition overrides
+        #[command(flatten)]
+        effect_args: EffectArgs,
+    },
+    /// clear wallpaper history
+    Clear {
+        /// clear only a specific monitor
+        #[arg(short = 'm', long, value_name = "output")]
+        monitor: Option<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -510,6 +561,7 @@ mod tests {
     use super::{EffectArgs, WallrCli, WallrDaemonCli, parse_timestamp_ms};
     use clap::Parser;
 
+    // the daemon binary parses its own cli; it must not grow subcommands.
     #[test]
     fn daemon_cli_has_a_direct_service_interface() {
         let cli = WallrDaemonCli::try_parse_from([
@@ -564,6 +616,7 @@ mod tests {
 
     #[test]
     fn effect_args_validate_origin_and_direction() {
+        // presets and "x,y" pairs pass, everything malformed must fail.
         let mut args = EffectArgs {
             origin: Some("center".into()),
             ..EffectArgs::default()

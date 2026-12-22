@@ -1,3 +1,5 @@
+// Embedded at build time so the installed binary doesn't need the shader
+// sources next to it at runtime.
 pub const EFFECTS_SHADER: &str = include_str!("../../shaders/effects.wgsl");
 pub const NV12_TO_RGB_SHADER: &str = include_str!("../../shaders/nv12_to_rgb.wgsl");
 
@@ -5,6 +7,8 @@ pub const NV12_TO_RGB_SHADER: &str = include_str!("../../shaders/nv12_to_rgb.wgs
 mod tests {
     use super::{EFFECTS_SHADER, NV12_TO_RGB_SHADER};
 
+    // naga parses and type-checks WGSL on the CPU, so the shaders get
+    // verified in CI even on machines without a GPU.
     fn validate(source: &str) {
         let module = naga::front::wgsl::parse_str(source).expect("bundled WGSL should parse");
         naga::valid::Validator::new(

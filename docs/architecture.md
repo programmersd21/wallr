@@ -1,9 +1,9 @@
 # architecture
 
 `wallr` is the command-line client. `wallr-daemon` owns the wayland
-connection, wallpaper state, rendering, and media playback. The client sends
+connection, wallpaper state, rendering, and media playback. the client sends
 commands over a unix socket and starts the daemon directly when configured.
-The daemon uses SCTK 0.21 for wayland integration.
+the daemon uses sctk 0.21 for wayland integration.
 
 ```text
 wallr client ── unix socket ── wallr-daemon ── wayland compositor
@@ -13,43 +13,43 @@ wallr client ── unix socket ── wallr-daemon ── wayland compositor
 
 ## startup and idle
 
-The client avoids creating an async runtime for simple local commands such as
-`wallr config path`. The daemon uses a current-thread tokio runtime. Static
+the client avoids creating an async runtime for simple local commands such as
+`wallr config path`. the daemon uses a current-thread tokio runtime. static
 wallpapers use `wl_shm` when the surface protocol allows it; transitions, gif,
-video, and surfaces already using the gpu path use wgpu. Settled wallpapers do
+video, and surfaces already using the gpu path use wgpu. settled wallpapers do
 not run a frame loop.
 
-Saved static wallpapers are restored on daemon startup. After committing a
-shared-memory wallpaper buffer, the daemon flushes the Wayland connection so
+saved static wallpapers are restored on daemon startup. after committing a
+shared-memory wallpaper buffer, the daemon flushes the wayland connection so
 the compositor receives it even when no further events wake the daemon.
 
 ## images and transitions
 
-Static images without transitions use bounded `wl_shm` buffers. Fill images
+static images without transitions use bounded `wl_shm` buffers. fill images
 are scaled and center-cropped to the output before the buffer is committed, so
 large wallpapers do not initialize wgpu just because their aspect ratio differs.
-Image sizing and scaling are shared with the gpu renderer. A bounded compressed
-cache can avoid decoding a recently used image again. Shared-memory buffers are
-reused after the compositor releases them. The pool is bounded and reclaimed
+image sizing and scaling are shared with the gpu renderer. a bounded compressed
+cache can avoid decoding a recently used image again. shared-memory buffers are
+reused after the compositor releases them. the pool is bounded and reclaimed
 after a quiet interval; cleanup is woken by commits rather than polling while
 the wallpaper is idle.
 
-Transitions use persistent wgpu resources and a fullscreen shader. Progress
-follows elapsed time rather than frame count. Replacing a wallpaper cancels
+transitions use persistent wgpu resources and a fullscreen shader. progress
+follows elapsed time rather than frame count. replacing a wallpaper cancels
 obsolete transition work.
 
 ## live media
 
-GIF frames follow their timing metadata. FFmpeg decodes video using a bounded
-frame queue and timestamp-based presentation. Old frames may be dropped when
-playback falls behind. Requested hardware decoding is reported as active only
+gif frames follow their timing metadata. ffmpeg decodes video using a bounded
+frame queue and timestamp-based presentation. old frames may be dropped when
+playback falls behind. requested hardware decoding is reported as active only
 after a hardware frame is received; software fallback remains available.
 
 ## outputs and state
 
-Each output has its own wayland surface, scaling, and render state. The daemon
+each output has its own wayland surface, scaling, and render state. the daemon
 tracks output changes and stores the last successfully applied wallpaper for
-restore after restart. Rendering resources are reused until output dimensions
+restore after restart. rendering resources are reused until output dimensions
 or media format require a change.
 
 ## crates

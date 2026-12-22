@@ -20,4 +20,4 @@ wallr ipc seek 1:30
 wallr ipc info
 ```
 
-See the [cli reference](cli-reference.md) for all commands and options.
+see the [cli reference](cli-reference.md) for all commands and options.

@@ -72,7 +72,7 @@ jobs:
           contributing = Path("CONTRIBUTING.md").read_text()
           if not re.search(rf"SCTK {re.escape(sctk)}\b", architecture):
               raise SystemExit(f"docs/architecture.md must identify SCTK {sctk}")
-          if f"msrv-{msrv}" not in readme or not re.search(
+          if not re.search(rf"rust {re.escape(msrv)} or\s+newer", readme) or not re.search(
               rf"rust {re.escape(msrv)} or\s+newer", contributing
           ):
               raise SystemExit(f"README.md and CONTRIBUTING.md must identify MSRV {msrv}")
@@ -94,8 +94,8 @@ jobs:
             test "$crate_version" = "$VERSION"
           done
           grep -Fq "version = \"$VERSION\"" flake.nix
-          test "$VERSION" = "0.8.12"
-          grep -q "## \[0.8.12\]" CHANGELOG.md
+          test "$VERSION" = "0.9.0"
+          grep -q "## \[0.9.0\]" CHANGELOG.md
 
   msrv:
     name: MSRV (1.90)

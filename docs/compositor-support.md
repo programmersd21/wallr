@@ -11,7 +11,7 @@ wallr needs a wayland compositor that supports `wlr-layer-shell`.
 | kde plasma wayland | supported when layer-shell is available |
 | gnome/mutter | unsupported; it does not provide the required protocol |
 
-On niri, place the wallpaper layer behind the desktop:
+on niri, place the wallpaper layer behind the desktop:
 
 ```kdl
 layer-rule {
@@ -20,5 +20,5 @@ layer-rule {
 }
 ```
 
-Compositor behavior can vary by version. Include the compositor version and
+compositor behavior can vary by version. include the compositor version and
 `wallr doctor` output when reporting a problem.

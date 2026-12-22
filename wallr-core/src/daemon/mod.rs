@@ -1,3 +1,6 @@
+//! the wallpaper daemon: wayland surfaces per output, gpu rendering, ipc
+//! command handling and the shm fast path for static wallpapers.
+
 use crate::config::WallrConfig;
 use crate::ipc::{IpcCommand, IpcResponse, IpcSocket, remove_socket_if_owned};
 use crate::renderer::Renderer;
@@ -33,6 +36,7 @@ use wayland_protocols::wp::viewporter::client::{
     wp_viewport::{self, WpViewport},
     wp_viewporter::{self, WpViewporter},
 };
+/// everything that can stop the daemon from starting or serving.
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonError {
     #[error("daemon already running: {0}")]
@@ -60,7 +64,7 @@ struct WaylandWindow {
 }
 
 // SAFETY: wgpu requires a Send + Sync handle for surface creation. These
-// pointers are only opaque identifiers passed to wgpu; Wallr never dereferences
+// pointers are only opaque identifiers passed to wgpu; wallr never dereferences
 // them. The display pointer names the process-global Wayland `wl_display`
 // connection, which lives until process exit. The surface pointer names a
 // `wl_surface` whose proxy is cloned into `RenderState::shm_surface` and is not
@@ -89,6 +93,8 @@ impl HasDisplayHandle for WaylandWindow {
     }
 }
 
+/// cached per-output facts. `wl_output` is kept around so global events can
+/// be matched back to an entry.
 #[derive(Clone)]
 struct OutputInfo {
     name: String,
@@ -98,6 +104,8 @@ struct OutputInfo {
     wl_output: wl_output::WlOutput,
 }
 
+/// ties an output id to its render state, plus an `active` flag so detached
+/// cleanup/restore tasks can tell whether they've been superseded by unplug.
 #[derive(Clone)]
 struct OutputLifecycle {
     name: String,
@@ -105,6 +113,8 @@ struct OutputLifecycle {
     active: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// everything the wayland callbacks share: protocol state, outputs, surfaces,
+/// and the hotplug hook that connects them to the daemon's render states.
 struct WaylandState {
     registry_state: RegistryState,
     output_state: OutputState,
@@ -126,31 +136,32 @@ struct WaylandState {
     hotplug: Option<DaemonHotplug>,
 }
 
-/// Wrapper around a raw display/surface pointer that must cross into a
+/// wrapper around a raw display/surface pointer that must cross into a
 /// `spawn_blocking` task or an `Arc`-shared `RenderState`.
 ///
 /// SAFETY: the daemon's `Connection` (display) is held for the process
-/// lifetime, so the display pointer stays valid. Each raw surface pointer is
+/// lifetime, so the display pointer stays valid. each raw surface pointer is
 /// paired with a cloned `wl_surface::WlSurface` proxy stored in the same
-/// `RenderState`; that proxy keeps the protocol object alive. Teardown bumps
+/// `RenderState`; that proxy keeps the protocol object alive. teardown bumps
 /// the playback generation, stops playback, waits for the render lock, and
 /// drops the layer surface only after no render task can still use the
-/// pointer, so the pointer cannot dangle while a render task runs. The wrapper
+/// pointer, so the pointer cannot dangle while a render task runs. the wrapper
 /// is `Send` but intentionally not `Sync`: shared access must be serialized by
 /// the surrounding `Mutex`/render lock.
 struct SendDisplayPtr(*mut std::ffi::c_void);
 unsafe impl Send for SendDisplayPtr {}
 
-/// Shared context for hotplug operations. Stored in `WaylandState` so the
+/// shared context for hotplug operations. stored in `WaylandState` so the
 /// output callbacks can create/destroy render states without needing access
 /// to the full `Daemon` state.
 struct DaemonHotplug {
     renderer: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<Renderer>>>>,
     config: crate::config::WallrConfig,
+    effects_config: Arc<std::sync::RwLock<crate::config::ImageEffectsConfig>>,
     display_ptr: SendDisplayPtr,
-    /// Shared render-state map. Protected by `tokio::sync::Mutex` so the IPC
-    /// handler (async) and the Wayland callbacks (sync, via `blocking_dispatch`)
-    /// can both access it. The Wayland thread never holds this across an await,
+    /// shared render-state map. protected by `tokio::sync::Mutex` so the ipc
+    /// handler (async) and the wayland callbacks (sync, via `blocking_dispatch`)
+    /// can both access it. the wayland thread never holds this across an await,
     /// so there is no risk of deadlocking the event loop.
     render_states: std::sync::Arc<
         tokio::sync::Mutex<
@@ -167,6 +178,8 @@ impl ProvidesRegistryState for WaylandState {
     registry_handlers![OutputState,];
 }
 
+// required boilerplate: we bind the compositor global, so we must implement its
+// handler. none of these events matter to a wallpaper.
 impl CompositorHandler for WaylandState {
     fn scale_factor_changed(
         &mut self,
@@ -210,6 +223,8 @@ impl CompositorHandler for WaylandState {
     }
 }
 
+// same story for the region, viewporter and viewport protocols: implemented
+// because they're bound, events ignored.
 impl wayland_client::Dispatch<wayland_client::protocol::wl_region::WlRegion, ()> for WaylandState {
     fn event(
         _state: &mut WaylandState,
@@ -246,6 +261,10 @@ impl Dispatch<WpViewport, ()> for WaylandState {
     }
 }
 
+/// logical size to hand to wp_viewport. the compositor is allowed to send a
+/// configure with only one dimension (or none) non-zero, so a missing one is
+/// derived from the physical size's aspect ratio. none means "no usable
+/// size yet" - the caller waits for another configure.
 fn viewport_destination(configured: (u32, u32), physical: (u32, u32)) -> Option<(i32, i32)> {
     let (width, height) = configured;
     let (physical_width, physical_height) = physical;
@@ -272,8 +291,9 @@ mod viewport_tests {
     use super::{
         VideoPresentAction, advance_gif_slots, clamp_max_fps, clamp_preload_frames,
         crop_fill_to_output, is_transient_wallpaper_error, is_usable_wallpaper_file,
-        persist_wallpaper_at, read_wallpaper_state, sort_named_targets, validate_live_config,
-        video_present_action, viewport_destination, wallpaper_source_id, write_wallpaper_state,
+        next_gif_frame_boundary, persist_wallpaper_at, read_wallpaper_state, sort_named_targets,
+        validate_live_config, video_present_action, viewport_destination, wallpaper_source_id,
+        write_wallpaper_state,
     };
     use crate::renderer::FrameStatus;
 
@@ -319,6 +339,17 @@ mod viewport_tests {
         // frame, never on a stale texture.
         let jump = advance_gif_slots(1, 1, 2, 4, true);
         assert_eq!((jump.0, jump.1, jump.3), (0, 4, true));
+    }
+
+    #[test]
+    fn gif_frame_boundary_keeps_large_loop_counts() {
+        let elapsed = std::time::Duration::from_secs(5_000_000_000);
+        let total = std::time::Duration::from_secs(1);
+        let frame_start = std::time::Duration::from_millis(500);
+        assert_eq!(
+            next_gif_frame_boundary(elapsed, total, frame_start),
+            elapsed + frame_start
+        );
     }
 
     #[test]
@@ -496,6 +527,8 @@ mod viewport_tests {
         assert!(validate_live_config(&cfg).is_err());
         cfg.video.preload_frames = 2;
         cfg.daemon.max_fps = Some(0);
+        assert!(validate_live_config(&cfg).is_ok());
+        cfg.daemon.max_fps = Some(crate::ipc::MAX_VIDEO_FPS + 1);
         assert!(validate_live_config(&cfg).is_err());
     }
 }
@@ -591,6 +624,8 @@ impl OutputHandler for WaylandState {
         };
 
         // Resolve the compositor-provided name (e.g. "DP-1", "HDMI-A-1").
+        // Falls back to the description, then make+model, then "output-{id}"
+        // so a monitor always has *some* stable name to target.
         if let Some(info_data) = self.output_state.info(&info.wl_output) {
             if let Some(mode) = info_data.modes.iter().find(|m| m.current) {
                 info.width = mode.dimensions.0 as u32;
@@ -623,7 +658,9 @@ impl OutputHandler for WaylandState {
             let name = info.name.clone();
             let renderer = self.hotplug.as_ref().unwrap().renderer.clone();
             let display_ptr = self.hotplug.as_ref().unwrap().display_ptr.0;
-            let config = self.hotplug.as_ref().unwrap().config.clone();
+            let hotplug = self.hotplug.as_ref().unwrap();
+            let config = hotplug.config.clone();
+            let effects_config = hotplug.effects_config.clone();
             match create_render_state_for_output_sync(
                 &renderer,
                 display_ptr,
@@ -631,6 +668,7 @@ impl OutputHandler for WaylandState {
                 _qh,
                 &info,
                 &config,
+                effects_config,
             ) {
                 Ok(rs) => {
                     let rs = std::sync::Arc::new(tokio::sync::Mutex::new(rs));
@@ -711,7 +749,7 @@ impl OutputHandler for WaylandState {
             info.height = new_height;
             info.scale_factor = new_scale;
 
-            // Reconfigure the wgpu surface when dimensions or scale change.
+            // reconfigure the wgpu surface when dimensions or scale change.
             if changed {
                 let name = info.name.clone();
                 if let Some(ref hotplug) = self.hotplug {
@@ -769,9 +807,11 @@ impl OutputHandler for WaylandState {
                 .map(|position| self.surfaces.swap_remove(position).1);
             let lifecycle = self.output_lifecycles.remove(&id);
             if let Some(lifecycle) = &lifecycle {
+                // mark inactive first: restore/cleanup tasks check this flag
+                // and give up instead of resurrecting the dead output.
                 lifecycle.active.store(false, Ordering::SeqCst);
             }
-            // Remove the render state from the shared map and stop playback.
+            // remove the render state from the shared map and stop playback.
             if let (Some(hotplug), Some(lifecycle)) = (&self.hotplug, lifecycle) {
                 let render_states = hotplug.render_states.clone();
                 tokio::spawn(async move {
@@ -785,12 +825,16 @@ impl OutputHandler for WaylandState {
                     drop(states);
 
                     let state = lifecycle.render_state.lock().await;
+                    // bump generation + wake the pacer so any live player
+                    // exits before we touch its resources.
                     state.playback_gen.fetch_add(1, Ordering::SeqCst);
                     state.pacer.notify();
                     state.video_playback.stop();
                     let render_lock = state.render_lock.clone();
                     drop(state);
 
+                    // wait out an in-flight render before dropping the layer
+                    // surface the render task may still be drawing into.
                     let _ = tokio::task::spawn_blocking(move || {
                         drop(
                             render_lock
@@ -819,7 +863,7 @@ delegate_registry!(WaylandState);
 
 smithay_client_toolkit::delegate_dispatch2!(WaylandState);
 
-/// Wakes paced live-playback loops when a new commit bumps the generation.
+/// wakes paced live-playback loops when a new commit bumps the generation.
 struct LivePacer {
     lock: std::sync::Mutex<()>,
     cond: std::sync::Condvar,
@@ -838,7 +882,7 @@ impl LivePacer {
         self.cond.notify_all();
     }
 
-    /// Blocks until `deadline` or until `notify` is called, whichever comes
+    /// blocks until `deadline` or until `notify` is called, whichever comes
     /// first.
     fn wait_until(&self, deadline: std::time::Instant) {
         let guard = self.lock.lock().unwrap();
@@ -846,17 +890,19 @@ impl LivePacer {
         if deadline <= now {
             return;
         }
-        // A notification is a real scheduling event: it means a newer
-        // wallpaper may have superseded the current player.  Using
+        // a notification is a real scheduling event: it means a newer
+        // wallpaper may have superseded the current player. using
         // `wait_timeout_while` with an always-true predicate turns every
         // notify into a spurious wakeup and makes the waiter sleep until its
-        // full deadline anyway (up to 24h for paused GIFs).  A plain timed
+        // full deadline anyway (up to 24h for paused gifs). a plain timed
         // wait returns on notify; the caller then checks the generation and
         // exits without another decode/upload/present.
         let _ = self.cond.wait_timeout(guard, deadline - now);
     }
 }
 
+/// per-output rendering state: the lazily-created gpu resources, the shm fast
+/// path, and playback bookkeeping for one monitor.
 struct RenderState {
     /// GPU resources are grouped behind one ownership boundary so the next
     /// lazy-GPU step can replace this with an optional, on-demand state
@@ -897,6 +943,8 @@ struct RenderState {
     scaling_mode: u32,
     /// Effect used by the active request, for idempotent switch detection.
     current_effect: Option<crate::animation::Effect>,
+    image_effects: Arc<std::sync::RwLock<crate::config::ImageEffectsConfig>>,
+    current_image_effects: Option<crate::config::ImageEffectsConfig>,
     /// Per-output uniform buffer + bind group (Issue #9 race fix).
     /// Path of the last wallpaper set on this output (for restore).
     last_wallpaper: Option<std::path::PathBuf>,
@@ -942,6 +990,7 @@ struct RenderState {
 }
 
 struct CachedShmImage {
+    // path + identity + geometry: the cache only hits when all of them match.
     path: std::path::PathBuf,
     source: WallpaperSourceId,
     scaling_mode: u32,
@@ -953,6 +1002,8 @@ struct CachedShmImage {
     raw_len: usize,
 }
 
+/// file identity: dev+ino catches replacement (mv over the path), size+mtime
+/// catches in-place edits that keep the inode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WallpaperSourceId {
     dev: u64,
@@ -972,6 +1023,9 @@ fn wallpaper_source_id(path: &std::path::Path) -> Option<WallpaperSourceId> {
     })
 }
 
+/// gpu resources for one output. `gpu: None` on `RenderState` is the normal
+/// state for a static wallpaper - this is only built when something animated
+/// or a transition actually needs it.
 struct GpuState {
     renderer: std::sync::Arc<Renderer>,
     /// Owned, not leaked: output hotplug must release the swapchain when the
@@ -981,7 +1035,7 @@ struct GpuState {
     per_output_uniforms: std::sync::Arc<crate::renderer::PerOutputUniforms>,
 }
 
-/// Everything the transition render task needs; the daemon state has already
+/// everything the transition render task needs; the daemon state has already
 /// been promoted to the new wallpaper before a transition is spawned.
 struct CommitData {
     bg_bind: wgpu::BindGroup,
@@ -1006,11 +1060,29 @@ struct CommitData {
     generation: u64,
     /// Scaling mode: 0=Fill, 1=Fit, 2=Stretch, 3=Center, 4=Tile.
     scaling_mode: u32,
+    image_effects: Arc<std::sync::RwLock<crate::config::ImageEffectsConfig>>,
     /// Optional cap for live video presentation.
     max_fps: Option<u32>,
 }
 
+// a render task reads the latest settings at each frame so reloads affect
+// live media without stopping its decoder. poisoned locks are recovered - a
+// panic elsewhere shouldn't take the wallpaper down.
+fn image_effects_snapshot(
+    effects: &Arc<std::sync::RwLock<crate::config::ImageEffectsConfig>>,
+) -> crate::config::ImageEffectsConfig {
+    *effects
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 impl RenderState {
+    fn image_effects_snapshot(&self) -> crate::config::ImageEffectsConfig {
+        image_effects_snapshot(&self.image_effects)
+    }
+
+    /// lazily creates the shared renderer and this output's wgpu surface.
+    /// the renderer is shared by all outputs, the surface is per-output.
     fn ensure_gpu(&mut self) -> anyhow::Result<()> {
         if self.gpu.is_some() {
             return Ok(());
@@ -1024,6 +1096,8 @@ impl RenderState {
             if let Some(renderer) = shared.as_ref() {
                 renderer.clone()
             } else {
+                // we're on a blocking worker here, so block_on is allowed
+                // (and the only way to await Renderer::new from sync code).
                 let renderer = tokio::runtime::Handle::current()
                     .block_on(Renderer::new(&self.preferred_gpu))
                     .map_err(|e| anyhow::anyhow!("GPU init failed: {e}"))?;
@@ -1042,6 +1116,8 @@ impl RenderState {
             .create_surface(&window_handle)
             .map_err(|e| anyhow::anyhow!("wgpu surface creation failed: {e:?}"))?;
         let formats = wgpu_surface.get_capabilities(&renderer.adapter).formats;
+        // prefer sRGB BGRA (the usual wayland format), else whatever the
+        // compositor offers first.
         let format = formats
             .iter()
             .copied()
@@ -1062,17 +1138,17 @@ impl RenderState {
                 desired_maximum_frame_latency: 1,
             },
         );
-        // SAFETY: the Wayland display and layer surface are retained by the
+        // SAFETY: the wayland display and layer surface are retained by the
         // daemon for the lifetime of this render state. `RenderState` owns a
         // cloned `wl_surface` proxy and output teardown waits for the render
         // lock before dropping it, so extending the borrow to 'static is
-        // valid. Storing the surface by value (instead of leaking it) lets a
+        // valid. storing the surface by value (instead of leaking it) lets a
         // disconnected output release the swapchain.
-        // SAFETY: `create_surface` borrows the Wayland display/surface for
+        // SAFETY: `create_surface` borrows the wayland display/surface for
         // the call; the daemon retains both for the lifetime of this render
         // state (the `Connection` lives until process exit and the cloned
-        // `wl_surface` proxy is stored in `RenderState`). Extending the
-        // borrow to `'static` is therefore sound. The `Surface` is later
+        // `wl_surface` proxy is stored in `RenderState`). extending the
+        // borrow to `'static` is therefore sound. the `Surface` is later
         // released by dropping the `Arc`, which hands the swapchain back to
         // wgpu; it is not leaked.
         let wgpu_surface: wgpu::Surface<'static> = unsafe { std::mem::transmute(wgpu_surface) };
@@ -1093,10 +1169,10 @@ impl RenderState {
         duration_ms: u32,
         scaling_mode: u32,
     ) -> anyhow::Result<()> {
-        // Setting the already-active source is an idempotent operation. Do
-        // not decode it, allocate another GPU texture, or enqueue another
-        // transition merely because a watcher/IPC client repeated the same
-        // request. This is especially important for bursty wallpaper
+        // setting the already-active source is an idempotent operation. do
+        // not decode it, allocate another gpu texture, or enqueue another
+        // transition merely because a watcher/ipc client repeated the same
+        // request. this is especially important for bursty wallpaper
         // scripts, where the no-op path should be effectively free.
         if !self.blanked
             && (self.current_bind.is_some() || self.shm_buffers.iter().any(|b| b.is_some()))
@@ -1104,12 +1180,13 @@ impl RenderState {
             && self.last_wallpaper_source == wallpaper_source_id(path)
             && self.scaling_mode == scaling_mode
             && self.current_effect.as_ref() == Some(effect)
+            && self.current_image_effects == Some(self.image_effects_snapshot())
         {
             return Ok(());
         }
-        // A zero-duration static commit does not need a shader or a swapchain
-        // frame. Hand the pixels directly to the compositor and release the
-        // persistent GPU image, matching the low-idle-cost architecture used
+        // a zero-duration static commit does not need a shader or a swapchain
+        // frame. hand the pixels directly to the compositor and release the
+        // persistent gpu image, matching the low-idle-cost architecture used
         // by dedicated static wallpaper daemons.
         let is_animated_image = path
             .extension()
@@ -1120,11 +1197,12 @@ impl RenderState {
         if duration_ms == 0
             && !is_animated_image
             && !crate::video::VideoDecoder::is_video_file(path)
+            && self.image_effects_snapshot().is_neutral()
             && !self.gpu_surface_used
         {
-            // Cancel an older transition before taking the shared-memory
-            // route. Otherwise a FIFO-presenting render task can retain the
-            // render lock and its GPU resources while this static request
+            // cancel an older transition before taking the shared-memory
+            // route. otherwise a FIFO-presenting render task can retain the
+            // render lock and its gpu resources while this static request
             // falls back or waits, inflating settled RSS after a switch.
             self.playback_gen.fetch_add(1, Ordering::SeqCst);
             self.pacer.notify();
@@ -1142,14 +1220,15 @@ impl RenderState {
             self.current_height = 0;
             self.scaling_mode = scaling_mode;
             self.current_effect = Some(effect.clone());
+            self.current_image_effects = Some(self.image_effects_snapshot());
             self.last_wallpaper = Some(path.to_path_buf());
             self.last_wallpaper_source = wallpaper_source_id(path);
             self.blanked = false;
-            // Dropping the old bind group/texture is enough to release the
-            // Rust-side ownership. A blocking device drain here makes every
-            // static switch wait for unrelated GPU work even though the new
-            // frame is already compositor-owned through wl_shm. The render
-            // path polls when it actually needs synchronization.
+            // dropping the old bind group/texture is enough to release the
+            // rust-side ownership. a blocking device drain here would make
+            // every static switch wait for unrelated gpu work even though the
+            // new frame is already compositor-owned through wl_shm. the
+            // render path polls when it actually needs synchronization.
             return Ok(());
         }
         self.ensure_gpu()?;
@@ -1157,8 +1236,9 @@ impl RenderState {
         self.gpu_surface_used = true;
         self.scaling_mode = scaling_mode;
         self.current_effect = Some(effect.clone());
+        self.current_image_effects = Some(self.image_effects_snapshot());
         self.spawn_transition(commit, effect, duration_ms);
-        // Update last_wallpaper after successful commit
+        // update last_wallpaper after successful commit
         self.last_wallpaper = Some(path.to_path_buf());
         self.last_wallpaper_source = wallpaper_source_id(path);
         Ok(())
@@ -1172,18 +1252,20 @@ impl RenderState {
         use image::{ImageDecoder, ImageReader};
         use std::os::unix::fs::MetadataExt as _;
 
-        // The wgpu transition task and the wl_shm fast path target the same
-        // layer surface. Serialize the protocol commit so a static switch
-        // cannot race an in-flight GPU present.
-        // A transition can be parked indefinitely in FIFO present while a
-        // compositor is suspended or a monitor is disabled. Never make an
-        // IPC/static switch wait behind that task: fall back to the normal
-        // GPU commit, which promotes the new generation and lets the stale
-        // transition exit before it renders again.
+        // the wgpu transition task and the wl_shm fast path target the same
+        // layer surface. serialize the protocol commit so a static switch
+        // cannot race an in-flight gpu present.
+        // a transition can be parked indefinitely in FIFO present while a
+        // compositor is suspended or a monitor is disabled. never make an
+        // ipc/static switch wait behind that task: try_lock failing falls
+        // back to the normal gpu commit, which promotes the new generation
+        // and lets the stale transition exit before it renders again.
         let Some(_render_guard) = self.render_lock.try_lock().ok() else {
             return Ok(false);
         };
 
+        // reuse the last decoded+compressed static image when nothing about
+        // it changed (same file contents, mode and output size).
         let source = std::fs::metadata(path)?;
         let current_source = wallpaper_source_id(path);
         let cached = self.cached_shm_image.as_ref().filter(|cached| {
@@ -1245,7 +1327,7 @@ impl RenderState {
             (rgba, width, height)
         };
         if width != self.width || height != self.height {
-            // wl_shm buffers are displayed at their native size. The GPU path
+            // wl_shm buffers are displayed at their native size. the gpu path
             // remains responsible for center/tile and other non-fullscreen
             // modes that cannot be represented by one compositor buffer.
             return Ok(false);
@@ -1482,6 +1564,7 @@ impl RenderState {
                 video_texture: Some(video_texture),
                 generation,
                 scaling_mode,
+                image_effects: self.image_effects.clone(),
                 max_fps: self.max_fps,
             });
         }
@@ -1551,6 +1634,7 @@ impl RenderState {
             video_texture: None,
             generation,
             scaling_mode,
+            image_effects: self.image_effects.clone(),
             max_fps: self.max_fps,
         })
     }
@@ -1633,15 +1717,18 @@ async fn restore_cached_wallpaper(name: &str, render_state: &Arc<Mutex<RenderSta
 
 const WALLPAPER_RETRY_ATTEMPTS: usize = 3;
 const WALLPAPER_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(150);
-/// `SlotPool` grows automatically when a buffer does not fit. Keep daemon
+/// `SlotPool` grows automatically when a buffer does not fit. keep daemon
 /// startup cheap instead of reserving a full output-sized shm mapping before
 /// the first static wallpaper is requested.
 const INITIAL_SHM_POOL_BYTES: usize = 4096;
-/// Keep the static cache from competing with the compositor's framebuffer
-/// buffers. Large photographic frames are decoded again instead of becoming
+/// keep the static cache from competing with the compositor's framebuffer
+/// buffers. large photographic frames are decoded again instead of becoming
 /// a hidden resident-memory tax.
 const STATIC_CACHE_LIMIT_BYTES: usize = 4 * 1024 * 1024;
 
+/// center-crops a cover-scaled image down to exactly the output size. none
+/// when the image is smaller than the output - it can't cover, and cropping
+/// would just cut content for nothing.
 fn crop_fill_to_output(
     image: &image::RgbaImage,
     output_width: u32,
@@ -1664,6 +1751,8 @@ fn crop_fill_to_output(
     )
 }
 
+/// runs a wallpaper switch on a blocking thread and retries transient errors.
+/// the state lock is released between attempts - we never sleep with it held.
 async fn set_wallpaper_with_retry(
     render_state: &Arc<Mutex<RenderState>>,
     path: &std::path::Path,
@@ -1702,6 +1791,8 @@ async fn set_wallpaper_with_retry(
 }
 
 fn is_transient_wallpaper_error(err: &anyhow::Error) -> bool {
+    // walk the anyhow chain: the interesting error is usually wrapped a
+    // level or two deep, and only explicitly transient kinds count.
     err.chain().any(|cause| {
         cause
             .downcast_ref::<std::io::Error>()
@@ -1719,6 +1810,9 @@ fn is_transient_wallpaper_error(err: &anyhow::Error) -> bool {
     })
 }
 
+// last/previous wallpaper bookkeeping lives in the cache dir, one directory
+// per kind and one plain file per monitor. the file holds the raw os string,
+// so non-utf8 paths survive (there's a test for that).
 fn wallpaper_state_root() -> std::path::PathBuf {
     dirs::cache_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
@@ -1736,6 +1830,7 @@ fn read_wallpaper_state(
 ) -> Option<std::path::PathBuf> {
     use std::os::unix::ffi::OsStringExt;
 
+    // raw bytes in, OsString out - never a utf8 round trip.
     let path = std::fs::read(wallpaper_state_path(root, state_dir, name)).ok()?;
     let wallpaper = std::path::PathBuf::from(std::ffi::OsString::from_vec(path));
     (!wallpaper.as_os_str().is_empty()).then_some(wallpaper)
@@ -1763,6 +1858,7 @@ fn write_wallpaper_state(
         .and_then(|value| value.to_str())
         .unwrap_or("wallpaper");
 
+    // same atomic write dance as history: unique temp file, fsync, rename.
     loop {
         let id = TEMP_ID.fetch_add(1, Ordering::Relaxed);
         let temporary_path = parent.join(format!(".{file_name}.{}.{}.tmp", std::process::id(), id));
@@ -1789,6 +1885,7 @@ fn write_wallpaper_state(
 }
 
 fn persist_wallpaper(name: &str, wallpaper: &std::path::Path) -> std::io::Result<()> {
+    // resolve the default root once; persist_wallpaper_at is the testable core.
     let root = wallpaper_state_root();
     persist_wallpaper_at(&root, name, wallpaper)
 }
@@ -1799,13 +1896,15 @@ fn persist_wallpaper_at(
     wallpaper: &std::path::Path,
 ) -> std::io::Result<()> {
     let current = read_wallpaper_state(root, "last_wallpaper", name);
-    // Hot-path no-op: a repeated set of the already-active wallpaper (bursty
+    // hot-path no-op: a repeated set of the already-active wallpaper (bursty
     // scripts, benchmark loops) must not pay two temp-file writes, two
-    // fsyncs, and two renames per call. The on-disk state is already correct,
+    // fsyncs, and two renames per call. the on-disk state is already correct,
     // and fsync latency spikes are the dominant jitter source on this path.
     if current.as_deref() == Some(wallpaper) {
         return Ok(());
     }
+    // only rotate to "previous" when the old file still exists and is
+    // actually different - restoring a deleted path would fail later.
     let previous = current.filter(|current| current.exists() && current != wallpaper);
     write_wallpaper_state(root, "last_wallpaper", name, wallpaper)?;
     if let Some(previous) = previous {
@@ -1814,12 +1913,12 @@ fn persist_wallpaper_at(
     Ok(())
 }
 
-/// Presents one frame per vsync until the wall-clock duration elapses. With
-/// PresentMode::Fifo, `get_current_texture` blocks until the previous frame
+/// presents one frame per vsync until the wall-clock duration elapses. with
+/// `PresentMode::Fifo`, `get_current_texture` blocks until the previous frame
 /// is presented, so this loop is paced to the monitor refresh rate, and the
 /// transition lasts exactly `duration_ms` on any refresh rate - frame-count
 /// pacing would run too fast on high-refresh panels and too slow when the
-/// present rate is low. If the compositor stops presenting, the loop can park
+/// present rate is low. if the compositor stops presenting, the loop can park
 /// inside a present; that is fine here because the task is detached.
 #[allow(clippy::too_many_arguments)]
 fn render_transition(
@@ -1835,9 +1934,9 @@ fn render_transition(
     duration_ms: u32,
     per_output_uniforms: &crate::renderer::PerOutputUniforms,
 ) {
-    // Do this check before taking the render lock. Rapid IPC updates can
+    // do this check before taking the render lock. rapid ipc updates can
     // otherwise queue several detached tasks, each retaining a complete
-    // incoming/outgoing GPU resource pair while waiting for its turn.
+    // incoming/outgoing gpu resource pair while waiting for its turn.
     if playback_gen.load(Ordering::Acquire) != commit.generation {
         reclaim_commit_resources(&renderer, commit);
         return;
@@ -1849,8 +1948,8 @@ fn render_transition(
     let duration = std::time::Duration::from_millis(u64::from(duration_ms.max(1)));
     let start = std::time::Instant::now();
     loop {
-        // A newer commit owns the output now. Abort before doing any more
-        // CPU/GPU work so superseded transitions release their bind groups,
+        // a newer commit owns the output now. abort before doing any more
+        // cpu/gpu work so superseded transitions release their bind groups,
         // textures, and task stack immediately instead of queueing behind the
         // render lock for the full transition duration.
         if playback_gen.load(Ordering::Acquire) != commit.generation {
@@ -1859,6 +1958,7 @@ fn render_transition(
         }
         let progress = start.elapsed().as_secs_f32() / duration.as_secs_f32();
         let uniforms = crate::animation::compute_effect_uniforms(&effect, progress.clamp(0.0, 1.0));
+        let image_effects = image_effects_snapshot(&commit.image_effects);
         let status = renderer.render_frame(
             crate::renderer::FrameRequest {
                 surface: &surface,
@@ -1873,6 +1973,7 @@ fn render_transition(
                 old_img_width: commit.old_img_width,
                 old_img_height: commit.old_img_height,
                 scaling_mode: commit.scaling_mode,
+                image_effects: &image_effects,
             },
             per_output_uniforms,
         );
@@ -1888,14 +1989,14 @@ fn render_transition(
         }
         match status {
             crate::renderer::FrameStatus::Presented => {}
-            // A stalled compositor parks inside `get_current_texture`; a
+            // a stalled compositor parks inside `get_current_texture`; a
             // timeout just means "try the next vsync" without breaking the
-            // wall-clock duration. Yield briefly so a struggling compositor
+            // wall-clock duration. yield briefly so a struggling compositor
             // is not hammered with back-to-back acquires.
             crate::renderer::FrameStatus::TimedOut => {
                 std::thread::sleep(std::time::Duration::from_millis(4));
             }
-            // The swapchain is stale (resize, scale, recreation). Reconfigure
+            // the swapchain is stale (resize, scale, recreation). reconfigure
             // once and continue the transition instead of blanking.
             crate::renderer::FrameStatus::Outdated | crate::renderer::FrameStatus::Lost => {
                 surface.configure(
@@ -1916,7 +2017,7 @@ fn render_transition(
         }
     }
 
-    // The transition ended; if the committed wallpaper is an animated GIF and
+    // the transition ended; if the committed wallpaper is an animated gif and
     // nothing superseded it while we rendered, keep the render lock and play
     // the frames live until the next commit bumps the generation.
     let mut animated = commit.animated.take();
@@ -1944,12 +2045,14 @@ fn render_transition(
             per_output_uniforms,
         );
     }
-    // Ensure resources from a completed static transition, or a live player
+    // ensure resources from a completed static transition, or a live player
     // that just stopped, are handed back to the backend before the detached
-    // task disappears. This is intentionally outside the frame hot path.
+    // task disappears. this is intentionally outside the frame hot path.
     reclaim_commit_resources(&renderer, commit);
 }
 
+/// drops the commit's textures/bind groups and makes the gpu finish with them
+/// while we can still afford to wait (we're on a detached blocking task).
 fn reclaim_commit_resources(renderer: &Renderer, commit: CommitData) {
     drop(commit);
     renderer
@@ -1958,10 +2061,10 @@ fn reclaim_commit_resources(renderer: &Renderer, commit: CommitData) {
         .ok();
 }
 
-/// GIF double-buffer slot advance.
+/// gif double-buffer slot advance.
 ///
-/// Returns the new (displayed texture index, displayed frame, idle-texture
-/// frame) plus whether the requested frame can be shown. A failed upload
+/// returns the new (displayed texture index, displayed frame, idle-texture
+/// frame) plus whether the requested frame can be shown. a failed upload
 /// leaves the previous frame presented so the caller retries; flipping to
 /// an unwritten texture makes the wallpaper visibly alternate between the
 /// old and new image.
@@ -1986,9 +2089,25 @@ fn advance_gif_slots(
     (cur, cur_frame, next_frame, false)
 }
 
-/// Presents live wallpaper frames until the next commit. One frame is
-/// presented per GIF frame boundary instead of at the monitor refresh rate.
-/// Two textures are double-buffered and frames are decompressed directly
+// work in nanoseconds so long-running animations do not wrap a loop counter.
+fn next_gif_frame_boundary(
+    elapsed: std::time::Duration,
+    total: std::time::Duration,
+    frame_start: std::time::Duration,
+) -> std::time::Duration {
+    let total_nanos = total.as_nanos().max(1);
+    // start of the current loop = elapsed rounded down to a multiple of total.
+    let loop_start_nanos = elapsed.as_nanos() / total_nanos * total_nanos;
+    let loop_start = std::time::Duration::new(
+        (loop_start_nanos / 1_000_000_000) as u64,
+        (loop_start_nanos % 1_000_000_000) as u32,
+    );
+    loop_start.saturating_add(frame_start)
+}
+
+/// presents live wallpaper frames until the next commit. one frame is
+/// presented per gif frame boundary instead of at the monitor refresh rate.
+/// two textures are double-buffered and frames are decompressed directly
 /// into a mapped staging ring (no intermediate copy), so the wake path only
 /// presents and the pacing sleep hides the decode/upload entirely.
 #[allow(clippy::too_many_arguments)]
@@ -2022,7 +2141,7 @@ fn play_live(
     let (bytes_per_row, rows) = (frame_w * 4, frame_h);
     let frame_bytes = bytes_per_row as u64 * rows as u64;
 
-    // Map+decompress+copy path needs a byte-per-row multiple of the copy
+    // map+decompress+copy path needs a byte-per-row multiple of the copy
     // alignment; fall back to write_texture for odd widths.
     let direct_upload = bytes_per_row % 256 == 0;
     let staging: Vec<wgpu::Buffer> = if direct_upload {
@@ -2048,7 +2167,7 @@ fn play_live(
     let binds = [bind_a, bind_b];
     let textures = [tex_a, tex_b];
 
-    // Uploads frame `index` into `textures[tgt]`. Returns true when the GPU
+    // uploads frame `index` into `textures[tgt]`. returns true when the gpu
     // copy was recorded.
     let upload = |renderer: &Renderer,
                   tgt: usize,
@@ -2059,20 +2178,39 @@ fn play_live(
         if direct_upload {
             let buffer = &staging[slot];
             let slice = buffer.slice(..);
-            slice.map_async(wgpu::MapMode::Write, |_| {});
-            renderer
+            let (mapped_tx, mapped_rx) = std::sync::mpsc::sync_channel(1);
+            slice.map_async(wgpu::MapMode::Write, move |result| {
+                let _ = mapped_tx.send(result);
+            });
+            let mapped = renderer
                 .device
                 .poll(wgpu::PollType::wait_indefinitely())
-                .ok();
+                .is_ok()
+                && matches!(mapped_rx.recv(), Ok(Ok(())));
+            if !mapped {
+                buffer.unmap();
+                tracing::warn!("GIF staging buffer could not be mapped; keeping the current frame");
+                return false;
+            }
             let size = slice.size() as usize;
             let mut tmp = vec![0u8; size];
             let ok = animated.decompress_into(index, &mut tmp);
-            if ok {
-                let mut mapped = slice.get_mapped_range_mut().unwrap();
-                mapped.copy_from_slice(&tmp);
-            }
+            let copied = if ok {
+                match slice.get_mapped_range_mut() {
+                    Ok(mut range) => {
+                        range.copy_from_slice(&tmp);
+                        true
+                    }
+                    Err(err) => {
+                        tracing::warn!("GIF staging buffer range could not be accessed: {err}");
+                        false
+                    }
+                }
+            } else {
+                false
+            };
             buffer.unmap();
-            if ok {
+            if copied {
                 let mut encoder = renderer
                     .device
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
@@ -2122,11 +2260,11 @@ fn play_live(
             return;
         }
 
-        // Check if paused - if so, keep presenting the current frame but don't advance
+        // check if paused - if so, keep presenting the current frame but don't advance
         if gif_paused.load(Ordering::SeqCst) {
-            // The compositor retains the last committed buffer. Re-presenting
-            // an identical frame while paused only burns CPU/GPU time and
-            // wakes laptops needlessly. Park until resume or a replacement
+            // the compositor retains the last committed buffer. re-presenting
+            // an identical frame while paused only burns cpu/gpu time and
+            // wakes laptops needlessly. park until resume or a replacement
             // wallpaper notifies the shared pacer.
             let pause_start = std::time::Instant::now();
             pacer.wait_until(std::time::Instant::now() + std::time::Duration::from_secs(86_400));
@@ -2136,13 +2274,13 @@ fn play_live(
 
         let index = animated.frame_index_at(start.elapsed() - paused_elapsed);
         if index != cur_frame {
-            // Advance the double buffer only when the next frame actually
-            // reaches the GPU. Uploads fail transiently while the streaming
-            // decoder catches up (loop wrap, uncached tail). Flipping the
+            // advance the double buffer only when the next frame actually
+            // reaches the gpu. uploads fail transiently while the streaming
+            // decoder catches up (loop wrap, uncached tail). flipping the
             // presented texture without data would show a stale frame for a
             // whole frame period: the on-screen result looks exactly like
             // the wallpaper alternating old/new/old as uploads alternate
-            // success and failure. Keep displaying the last good frame and
+            // success and failure. keep displaying the last good frame and
             // retry on the next pass instead.
             let target = cur ^ 1;
             let upload_ok = if next_frame == index {
@@ -2157,7 +2295,7 @@ fn play_live(
             let (new_cur, new_cur_frame, new_next, displayable) =
                 advance_gif_slots(cur, cur_frame, next_frame, index, upload_ok);
             if !displayable {
-                // The decoder has not caught up yet. Yield briefly so it can
+                // the decoder has not caught up yet. yield briefly so it can
                 // produce the frame instead of busy-spinning the program
                 // whole (a spin keeps every present late and reads as
                 // heavy frame-by-frame staggering); then retry.
@@ -2169,6 +2307,7 @@ fn play_live(
             next_frame = new_next;
         }
         let uniforms = crate::animation::compute_effect_uniforms(&static_effect, 1.0);
+        let image_effects = image_effects_snapshot(&commit.image_effects);
         let status = renderer.render_frame(
             crate::renderer::FrameRequest {
                 surface,
@@ -2183,14 +2322,15 @@ fn play_live(
                 old_img_width: animated.width,
                 old_img_height: animated.height,
                 scaling_mode: commit.scaling_mode,
+                image_effects: &image_effects,
             },
             per_output_uniforms,
         );
         match status {
             Ok(crate::renderer::FrameStatus::Presented) => {}
-            // A timeout is transient compositor backpressure, not a reason
+            // a timeout is transient compositor backpressure, not a reason
             // to stop the animation: yield briefly and keep presenting.
-            // (Previously any non-present status killed GIF playback.)
+            // (previously any non-present status killed gif playback.)
             Ok(crate::renderer::FrameStatus::TimedOut) => {
                 std::thread::sleep(std::time::Duration::from_millis(4));
             }
@@ -2216,17 +2356,16 @@ fn play_live(
             }
         }
 
-        // Pace to the next GIF frame boundary instead of presenting at the
+        // pace to the next gif frame boundary instead of presenting at the
         // monitor refresh rate: an animated wallpaper only needs a present
-        // when its frame changes. A commit wakes us via the pacer. The
+        // when its frame changes. a commit wakes us via the pacer. the
         // boundary is computed in absolute time (frame_start is loop-relative,
         // so add the completed loops) to stay correct after the animation
-        // wraps. While waiting, warm the idle texture with the next frame so
+        // wraps. while waiting, warm the idle texture with the next frame so
         // the wake path stays on the hot critical section.
         let elapsed = start.elapsed() - paused_elapsed;
         let total: std::time::Duration = animated.total_duration();
-        let loops = (elapsed.as_millis() / total.as_millis().max(1)) as u64;
-        let next_change = animated.frame_start(index + 1) + total * (loops as u32);
+        let next_change = next_gif_frame_boundary(elapsed, total, animated.frame_start(index + 1));
         let wait = next_change.saturating_sub(elapsed);
         if wait > std::time::Duration::ZERO {
             let next = index + 1;
@@ -2234,13 +2373,14 @@ fn play_live(
                 slot ^= 1;
                 next_frame = next;
             }
-            // A failed warm leaves next_frame stale on purpose: the boundary
+            // a failed warm leaves next_frame stale on purpose: the boundary
             // path above re-attempts the upload when the frame is needed.
             pacer.wait_until(std::time::Instant::now() + wait);
         }
     }
 }
 
+/// what the video loop should do about a present result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VideoPresentAction {
     Presented,
@@ -2258,7 +2398,7 @@ fn video_present_action(status: crate::renderer::FrameStatus) -> VideoPresentAct
     }
 }
 
-/// Live video playback loop: continuously updates texture with decoded frames.
+/// live video playback loop: continuously updates texture with decoded frames.
 fn play_video(
     renderer: &Renderer,
     surface: &wgpu::Surface<'static>,
@@ -2275,8 +2415,8 @@ fn play_video(
         tracing::warn!("Video conversion resources unavailable");
         return;
     };
-    // Task-local texture handle. Unchanged resolution reuses the commit's
-    // GPU resources every frame (upload + NV12 conversion only); only a
+    // task-local texture handle. unchanged resolution reuses the commit's
+    // gpu resources every frame (upload + nv12 conversion only); only a
     // genuine mid-stream resolution change recreates them.
     let mut owned_replacement: Option<crate::renderer::VideoTexture> = None;
     let mut texture: &crate::renderer::VideoTexture = initial.as_ref();
@@ -2289,7 +2429,7 @@ fn play_video(
     let mut last_present: Option<std::time::Instant> = None;
     let mut paused_last_iteration = false;
     loop {
-        // A newer commit superseded us. Do NOT touch the shared
+        // a newer commit superseded us. do NOT touch the shared
         // `video_playback` here: the successor commit already replaced the
         // decoder (video) or stopped it (static image), and stopping it now
         // would kill the successor's playback too.
@@ -2304,11 +2444,11 @@ fn play_video(
             }
         }
 
-        // Pull the next displayable frame. The decoder queue is bounded, so
+        // pull the next displayable frame. the decoder queue is bounded, so
         // this never blocks; unchanged frames need no upload or presentation.
         let mut frame_uploaded = false;
         if let Some(frame) = video_playback.next_frame_in_generation(commit.generation) {
-            // Mid-stream resolution change (rare): recreate only the video
+            // mid-stream resolution change (rare): recreate only the video
             // conversion resources instead of dropping every subsequent frame.
             if frame.width != width || frame.height != height {
                 match renderer.create_video_texture(frame.width, frame.height) {
@@ -2322,7 +2462,7 @@ fn play_video(
                         );
                         width = frame.width;
                         height = frame.height;
-                        // Drop any previous mid-stream replacement before
+                        // drop any previous mid-stream replacement before
                         // installing the new one so only one spare texture
                         // is ever alive in this task.
                         owned_replacement.take();
@@ -2339,14 +2479,14 @@ fn play_video(
                 }
             }
             if let Err(err) = renderer.update_video_texture(texture, &frame.data) {
-                // A transient GPU hiccup must not end playback; retry on the
+                // a transient gpu hiccup must not end playback; retry on the
                 // next frame instead.
                 tracing::warn!("Video frame upload failed: {err}");
             } else {
                 frame_uploaded = true;
             }
             // `frame` owns the only copy of the decoded planes; it drops here
-            // after GPU upload instead of lingering in any queue or cache.
+            // after gpu upload instead of lingering in any queue or cache.
         }
 
         if !frame_uploaded {
@@ -2354,8 +2494,8 @@ fn play_video(
                 return;
             }
             if video_playback.is_paused() {
-                // Deliberately paused: rest cheaply and wait for resume.
-                // Keep the watchdog and frame pacing state fresh so a resume
+                // deliberately paused: rest cheaply and wait for resume.
+                // keep the watchdog and frame pacing state fresh so a resume
                 // does not trip the stall detector or replay a burst of stale
                 // frames at full speed.
                 last_present = None;
@@ -2364,7 +2504,7 @@ fn play_video(
                 continue;
             }
             if paused_last_iteration {
-                // First iteration after resume: reset pacing baseline so the
+                // first iteration after resume: reset pacing baseline so the
                 // first post-pause frame is presented immediately instead of
                 // being dropped as "already due".
                 last_present = None;
@@ -2385,6 +2525,7 @@ fn play_video(
         }
 
         let uniforms = crate::animation::compute_effect_uniforms(&static_effect, 1.0);
+        let image_effects = image_effects_snapshot(&commit.image_effects);
         let status = renderer.render_frame(
             crate::renderer::FrameRequest {
                 surface,
@@ -2399,6 +2540,7 @@ fn play_video(
                 old_img_width: width,
                 old_img_height: height,
                 scaling_mode: commit.scaling_mode,
+                image_effects: &image_effects,
             },
             per_output_uniforms,
         );
@@ -2435,9 +2577,9 @@ fn play_video(
     }
 }
 
-/// Resolve target render states from an optional monitor name.
-/// Returns all states when `monitor` is None, or the specific named state.
-/// Returns an empty vec for unknown monitor names (letting callers return
+/// resolves target render states from an optional monitor name.
+/// returns all states when `monitor` is none, or the specific named state.
+/// returns an empty vec for unknown monitor names (letting callers return
 /// an error).
 async fn resolve_targets(
     render_states: &std::collections::HashMap<
@@ -2458,6 +2600,8 @@ async fn resolve_targets(
     }
 }
 
+/// same as `resolve_targets`, but keeps the monitor names and sorts them so
+/// "all outputs" operations are deterministic regardless of hashmap order.
 fn resolve_named_targets(
     render_states: &std::collections::HashMap<
         String,
@@ -2482,15 +2626,17 @@ fn resolve_named_targets(
 }
 
 fn sort_named_targets<T>(targets: &mut [(String, T)]) {
+    // by name only - the payload isn't orderable and shouldn't be.
     targets.sort_by(|left, right| left.0.cmp(&right.0));
 }
 
+// the shared render-state map: monitor name -> its state, behind an async mutex.
 type RenderStateMap = std::collections::HashMap<String, Arc<Mutex<RenderState>>>;
 type SharedRenderStates = std::sync::Arc<tokio::sync::Mutex<RenderStateMap>>;
 
-/// Snapshot target states while holding the map lock briefly, then drop the
-/// guard before any decode, GPU, or theme work. Holding the map lock across
-/// long operations would block hotplug insert/remove and other IPC commands.
+/// snapshot target states while holding the map lock briefly, then drop the
+/// guard before any decode, gpu, or theme work. holding the map lock across
+/// long operations would block hotplug insert/remove and other ipc commands.
 async fn snapshot_targets(
     map: &SharedRenderStates,
     monitor: Option<&str>,
@@ -2517,21 +2663,22 @@ async fn snapshot_all_named(map: &SharedRenderStates) -> Vec<(String, Arc<Mutex<
     targets
 }
 
-/// Returns settled outputs' shared-memory pools to the OS.
+/// returns settled outputs' shared-memory pools to the os.
 ///
-/// A committed shm buffer stays mapped as long as its pool lives, which
+/// a committed shm buffer stays mapped as long as its pool lives, which
 /// otherwise pins a full output-sized mapping per output forever (plus any
-/// flood growth). Once nothing is drawing, the compositor already owns the
+/// flood growth). once nothing is drawing, the compositor already owns the
 /// displayed pixels, so the pool and its bounded buffers can go: the
-/// next static set recreates a fresh minimal pool. Settled means no set in
-/// flight (state guard free) and no live transition, video, or GIF (those
-/// hold the render lock for their whole run). One async task, no OS thread.
+/// next static set recreates a fresh minimal pool. settled means no set in
+/// flight (state guard free) and no live transition, video, or gif (those
+/// hold the render lock for their whole run). one async task, no os thread.
 async fn reap_idle_shm_pools(
     states: SharedRenderStates,
     wake: std::sync::Arc<tokio::sync::Notify>,
 ) {
     loop {
         wake.notified().await;
+        // debounce: a burst of commits should settle once, not once each.
         while tokio::time::timeout(std::time::Duration::from_millis(250), wake.notified())
             .await
             .is_ok()
@@ -2574,14 +2721,16 @@ async fn reap_idle_shm_pools(
     }
 }
 
-/// Caps for live-applied configuration. Keeps queues bounded and prevents
-/// absurd scheduling values from IPC or config reload. Wallpaper playback
+/// caps for live-applied configuration. keeps queues bounded and prevents
+/// absurd scheduling values from ipc or config reload. wallpaper playback
 /// needs at most ~3 decoded frames in flight (bounded queue + one pending);
 /// a larger backlog only retains obsolete frames the display can never show.
 pub(crate) fn clamp_preload_frames(requested: usize) -> usize {
     requested.clamp(1, 3)
 }
 
+/// 0 and none both mean "uncapped"; anything else is clamped to the video
+/// fps limit so a typo can't ask for a million frames per second.
 pub(crate) fn clamp_max_fps(requested: Option<u32>) -> Option<u32> {
     match requested {
         Some(0) | None => None,
@@ -2589,17 +2738,18 @@ pub(crate) fn clamp_max_fps(requested: Option<u32>) -> Option<u32> {
     }
 }
 
-/// Returns true when `path` looks like a usable wallpaper file: exists, is a
-/// file, and has non-zero size. Used by IPC to avoid decoding
+/// returns true when `path` looks like a usable wallpaper file: exists, is a
+/// file, and has non-zero size. used by ipc to avoid decoding
 /// partially-written files.
 fn is_usable_wallpaper_file(path: &std::path::Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
 }
 
-/// Validates a freshly loaded config before it replaces the live one.
-/// Only checks values applied at runtime; unknown future keys are ignored by
+/// validates a freshly loaded config before it replaces the live one.
+/// only checks values applied at runtime; unknown future keys are ignored by
 /// serde defaults and never fail reload.
 fn validate_live_config(cfg: &WallrConfig) -> Result<(), String> {
+    cfg.effects.validate()?;
     if cfg.video.preload_frames > 64 {
         return Err(format!(
             "video.preload_frames {} exceeds maximum 64",
@@ -2607,26 +2757,29 @@ fn validate_live_config(cfg: &WallrConfig) -> Result<(), String> {
         ));
     }
     if let Some(fps) = cfg.daemon.max_fps
-        && (fps == 0 || fps > 1000)
+        && fps > crate::ipc::MAX_VIDEO_FPS
     {
-        return Err(format!("daemon.max_fps {fps} out of range 1..=1000"));
+        return Err(format!(
+            "daemon.max_fps {fps} exceeds maximum {}",
+            crate::ipc::MAX_VIDEO_FPS
+        ));
     }
     Ok(())
 }
 
-/// Tune glibc malloc for a wallpaper daemon's bursty allocation pattern.
-/// Animated/video decode issues thousands of transient multi-MB buffers
-/// (GIF canvases, zstd scratch, NV12 planes). Under that churn glibc's
+/// tune glibc malloc for a wallpaper daemon's bursty allocation pattern.
+/// animated/video decode issues thousands of transient multi-MB buffers
+/// (gif canvases, zstd scratch, nv12 planes). under that churn glibc's
 /// default *dynamic* mmap threshold adapts upward, after which freed blocks
 /// are retained in per-thread arenas instead of being munmap'd: measured
-/// 78 MiB stuck after GIF→static with defaults vs 25 MiB with a fixed
+/// 78 MiB stuck after gif->static with defaults vs 25 MiB with a fixed
 /// 128 KiB threshold (identical workload, `MALLOC_MMAP_THRESHOLD_` experiment).
-/// A fixed threshold keeps transient decode buffers on mmap (returned to the
-/// OS on free); a small trim threshold returns sbrk heap promptly.
+/// a fixed threshold keeps transient decode buffers on mmap (returned to the
+/// os on free); a small trim threshold returns sbrk heap promptly.
 #[cfg(target_os = "linux")]
 fn tune_allocator() {
     // SAFETY: mallopt with valid M_* parameters only adjusts allocator
-    // thresholds; it cannot invalidate live pointers. A 0 return merely
+    // thresholds; it cannot invalidate live pointers. a 0 return merely
     // keeps glibc defaults.
     unsafe {
         libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
@@ -2665,8 +2818,8 @@ impl Daemon {
     pub async fn start(self) -> Result<(), DaemonError> {
         tune_allocator();
         let socket_path = crate::config::expand_path(&self.config.daemon.socket)?;
-        // Reserve the socket before spending seconds on Wayland/GPU setup.
-        // The advisory lock plus inode-checked guard prevents concurrent
+        // reserve the socket before spending seconds on wayland/gpu setup.
+        // the advisory lock plus inode-checked guard prevents concurrent
         // startup from unlinking a live daemon's socket.
         let socket = IpcSocket::acquire(&socket_path).await.map_err(|err| {
             if matches!(err, crate::ipc::IpcError::AlreadyRunning(_)) {
@@ -2682,6 +2835,8 @@ impl Daemon {
         let backend = conn.backend();
         let display_ptr = backend.display_ptr() as *mut std::ffi::c_void;
 
+        // bind the core protocols. no layer shell or shm means wallpaper is
+        // impossible, so those are fatal; viewporter is optional below.
         let (globals, mut event_queue) = registry_queue_init(&conn)
             .map_err(|e| DaemonError::StartError(format!("registry_queue_init failed: {e:?}")))?;
         let qh = event_queue.handle();
@@ -2693,7 +2848,7 @@ impl Daemon {
         let shm = Shm::bind(&globals, &qh)
             .map_err(|e| DaemonError::StartError(format!("shm bind failed: {e:?}")))?;
 
-        // Bind compositor once for creating empty input regions (passthrough).
+        // bind compositor once for creating empty input regions (passthrough).
         let compositor = globals
             .bind::<wl_compositor::WlCompositor, WaylandState, smithay_client_toolkit::globals::GlobalData>(
                 &qh,
@@ -2727,8 +2882,8 @@ impl Daemon {
             hotplug: None,
         };
 
-        // Multiple roundtrips: some compositors deliver output events lazily
-        // across several dispatch cycles. Five roundtrips ensures all outputs
+        // multiple roundtrips: some compositors deliver output events lazily
+        // across several dispatch cycles. five roundtrips ensures all outputs
         // are discovered and their modes/scale are populated.
         for i in 0..5 {
             event_queue
@@ -2752,16 +2907,19 @@ impl Daemon {
                 .collect::<Vec<_>>()
         );
 
+        // the renderer is shared by all outputs and only built when the first
+        // output actually needs it - static wallpapers never initialize the gpu.
         let renderer: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<Renderer>>>> =
             std::sync::Arc::new(std::sync::Mutex::new(None));
+        let effects_config = Arc::new(std::sync::RwLock::new(self.config.effects));
 
-        // Create a LayerSurface, wgpu Surface, and RenderState for every
-        // known output. The key is the output's human-readable name (e.g.
-        // "DP-1", "eDP-1") so IPC can target a specific monitor.
+        // create a LayerSurface, wgpu Surface, and RenderState for every
+        // known output. the key is the output's human-readable name (e.g.
+        // "DP-1", "eDP-1") so ipc can target a specific monitor.
         let mut render_states_map: std::collections::HashMap<String, Arc<Mutex<RenderState>>> =
             std::collections::HashMap::new();
 
-        // Collect output info first so we can pass &mut wayland_state to the
+        // collect output info first so we can pass &mut wayland_state to the
         // helper (we need &mut to push LayerSurfaces into the surfaces vec).
         let output_info: Vec<(u32, OutputInfo)> = wayland_state
             .outputs
@@ -2789,6 +2947,7 @@ impl Daemon {
                 &qh,
                 info,
                 &self.config,
+                effects_config.clone(),
             )
             .await?;
             let rs = Arc::new(Mutex::new(rs));
@@ -2806,22 +2965,23 @@ impl Daemon {
             tracing::info!("Output ready: {name} ({proto_id})");
         }
 
-        // Wrap the render-state map in Arc<Mutex<...>> so it can be shared
-        // between the Wayland event loop (hotplug) and the IPC handler.
+        // wrap the render-state map in Arc<Mutex<...>> so it can be shared
+        // between the wayland event loop (hotplug) and the ipc handler.
         let render_states: std::sync::Arc<
             tokio::sync::Mutex<std::collections::HashMap<String, Arc<Mutex<RenderState>>>>,
         > = std::sync::Arc::new(tokio::sync::Mutex::new(render_states_map));
 
-        // Store the hotplug context in WaylandState so output callbacks can
+        // store the hotplug context in WaylandState so output callbacks can
         // create/destroy render states when outputs appear or disappear.
         wayland_state.hotplug = Some(DaemonHotplug {
             renderer: renderer.clone(),
             config: self.config.clone(),
+            effects_config: effects_config.clone(),
             display_ptr: SendDisplayPtr(display_ptr),
             render_states: render_states.clone(),
         });
 
-        // One more roundtrip to catch outputs that appeared between the
+        // one more roundtrip to catch outputs that appeared between the
         // initial roundtrips and the hotplug context being stored.
         event_queue
             .roundtrip(&mut wayland_state)
@@ -2830,19 +2990,23 @@ impl Daemon {
         let paused_clone = self.paused.clone();
         let engine_clone = self.engine.clone();
         let render_states_clone = render_states.clone();
-        // Reclaim settled output pools only after a shared-memory commit.
+        let history_file = Arc::new(
+            crate::history::HistoryFile::open(crate::history::HistoryStore::default_path())
+                .map_err(|err| DaemonError::StartError(format!("history storage: {err}")))?,
+        );
+        // reclaim settled output pools only after a shared-memory commit.
         tokio::spawn(reap_idle_shm_pools(
             render_states.clone(),
             wayland_state.shm_reaper.clone(),
         ));
-        // Generation counter for theme/hook work. Rapid A→B→C switches bump
+        // generation counter for theme/hook work. rapid a->b->c switches bump
         // the counter; detached theme tasks with a stale generation exit
         // without invoking external processes for obsolete wallpapers.
         let theme_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let theme_gen_clone = theme_gen.clone();
 
-        // Graceful shutdown on POSIX signals: stop video decoding, remove the
-        // IPC socket, and exit. The compositor releases the layer-shell
+        // graceful shutdown on posix signals: stop video decoding, remove the
+        // ipc socket, and exit. the compositor releases the layer-shell
         // surface automatically when the process exits.
         {
             let rs_map = render_states.clone();
@@ -2878,10 +3042,15 @@ impl Daemon {
 
         let ipc_socket_path = socket_path.clone();
         let reload_config_path = self.config_path.clone();
+        let effects_config_clone = effects_config.clone();
+        // one arm per command. handlers may await, but must never block the
+        // runtime: long work goes through spawn_blocking or detached tasks.
         socket.spawn(move |cmd| {
             let paused = paused_clone.clone();
             let engine = engine_clone.clone();
             let render_states_map = render_states_clone.clone();
+            let history_file = history_file.clone();
+            let effects_config = effects_config_clone.clone();
             let theme_gen = theme_gen_clone.clone();
             let stop_socket = ipc_socket_path.clone();
             let stop_identity = socket_identity;
@@ -2934,8 +3103,8 @@ impl Daemon {
                         }
                     }
                     IpcCommand::Reload => {
-                        // Re-read config from disk, validate, and apply live
-                        // values without rebuilding GPU state. Invalid configs
+                        // re-read config from disk, validate, and apply live
+                        // values without rebuilding gpu state. invalid configs
                         // keep the previous valid configuration.
                         let reload_path = reload_config_path.clone();
                         let fresh = tokio::task::spawn_blocking(move || {
@@ -2990,14 +3159,54 @@ impl Daemon {
                                 };
                             }
                         }
-                        // Apply video params per output without holding the
+                        // apply video params per output without holding the
                         // map lock across awaits.
+                        *effects_config
+                            .write()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = fresh.effects;
                         let targets = snapshot_all_named(&render_states_map).await;
-                        for (_, rs) in targets {
-                            let mut rs_lock = rs.lock().await;
-                            rs_lock.hw_accel = hw_accel;
-                            rs_lock.preload_frames = preload;
-                            rs_lock.max_fps = max_fps;
+                        for (name, rs) in targets {
+                            let redraw = {
+                                let mut state = rs.lock().await;
+                                state.hw_accel = hw_accel;
+                                state.preload_frames = preload;
+                                state.max_fps = max_fps;
+                                if state.current_image_effects == Some(fresh.effects) {
+                                    None
+                                } else {
+                                    state.last_wallpaper.clone().and_then(|path| {
+                                        let is_gif = path
+                                            .extension()
+                                            .and_then(|extension| extension.to_str())
+                                            .is_some_and(|extension| {
+                                                extension.eq_ignore_ascii_case("gif")
+                                            });
+                                        if crate::video::VideoDecoder::is_video_file(&path) || is_gif {
+                                            state.current_image_effects = Some(fresh.effects);
+                                            None
+                                        } else {
+                                            Some((
+                                                path,
+                                                state.current_effect.clone().unwrap_or_else(|| {
+                                                    crate::animation::Effect::Fade(
+                                                        crate::animation::FadeParams::default(),
+                                                    )
+                                                }),
+                                                state.scaling_mode,
+                                            ))
+                                        }
+                                    })
+                                }
+                            };
+                            if let Some((path, effect, scaling_mode)) = redraw
+                                && let Err(err) =
+                                    set_wallpaper_with_retry(&rs, &path, &effect, 0, scaling_mode)
+                                        .await
+                            {
+                                tracing::warn!(
+                                    "Could not apply reloaded image effects on {name}: {err}"
+                                );
+                            }
                         }
                         let _ = theme_gen;
                         IpcResponse {
@@ -3029,7 +3238,7 @@ impl Daemon {
                             };
                         }
 
-                        // Snapshot targets first, then drop the map lock
+                        // snapshot targets first, then drop the map lock
                         // before any decode/upload work so hotplug stays
                         // responsive while a switch is in flight.
                         let targets =
@@ -3047,9 +3256,9 @@ impl Daemon {
                         let effect = effect.unwrap_or_else(|| {
                             crate::animation::Effect::Fade(crate::animation::FadeParams::default())
                         });
-                        // Live playback only starts after the transition, so for
+                        // live playback only starts after the transition, so for
                         // videos an unrequested 2s fade reads as a long "load".
-                        // Default to a short fade unless the user asked for one.
+                        // default to a short fade unless the user asked for one.
                         let is_video = crate::video::VideoDecoder::is_video_file(&p);
                         let duration = duration_ms
                             .unwrap_or(if is_video { 150 } else { 2000 })
@@ -3086,6 +3295,17 @@ impl Daemon {
                                     if let Err(err) = persist_wallpaper(name, &p) {
                                         tracing::warn!(
                                             "Wallpaper changed on {name}, but state persistence failed: {err}"
+                                        );
+                                    }
+                                    let history_limit = engine.lock().await.config.history.limit;
+                                    let history_result = history_file.lock().and_then(|guard| {
+                                        let mut history = guard.load();
+                                        history.record(name, &p, history_limit);
+                                        guard.save(&history)
+                                    });
+                                    if let Err(err) = history_result {
+                                        tracing::warn!(
+                                            "Wallpaper changed on {name}, but history persistence failed: {err}"
                                         );
                                     }
                                 }
@@ -3193,8 +3413,8 @@ impl Daemon {
                                 },
                             };
                         }
-                        // When monitor is unspecified, seek all outputs.
-                        // The map lock was already dropped; work only on the
+                        // when monitor is unspecified, seek all outputs.
+                        // the map lock was already dropped; work only on the
                         // snapshot so hotplug stays responsive.
                         let mut seek_count = 0u32;
                         let mut errors = Vec::new();
@@ -3263,12 +3483,12 @@ impl Daemon {
                             lines.push(format!("  - {name}"));
                         }
 
-                        // Collect target output info
+                        // collect target output info
                         for (name, rs) in &targets {
                             let rs_lock = rs.lock().await;
-                            // GPU state is lazy: a static-only output may never
-                            // have initialized it. Report that instead of
-                            // panicking the IPC handler task.
+                            // gpu state is lazy: a static-only output may never
+                            // have initialized it. report that instead of
+                            // panicking the ipc handler task.
                             let gpu_info = rs_lock.gpu.as_ref().map_or_else(
                                 || "gpu: not initialized (static content)".to_string(),
                                 |gpu| {
@@ -3368,7 +3588,9 @@ impl Daemon {
                         }
                     }
                     IpcCommand::MonitorCurrent => {
-                        // Return info for the first output as "current".
+                        // return info for the first output as "current".
+                        // wayland has no real focus concept for a background
+                        // layer, so this is the best we can do.
                         let targets = snapshot_all_named(&render_states_map).await;
                         if let Some((name, rs)) = targets.first() {
                             let lock = rs.lock().await;
@@ -3473,6 +3695,132 @@ impl Daemon {
                             }
                         }
                     }
+                    IpcCommand::HistoryList { monitor, limit } => {
+                        let store = match history_file.lock() {
+                            Ok(guard) => guard.load(),
+                            Err(err) => {
+                                return IpcResponse::err(format!("failed to read history: {err}"));
+                            }
+                        };
+                        let default_limit = engine.lock().await.config.history.limit;
+                        let effective_limit = limit.unwrap_or(default_limit);
+                        let entries = store.list(monitor.as_deref(), effective_limit);
+                        let message = if entries.is_empty() {
+                            "no wallpaper history".to_string()
+                        } else {
+                            entries
+                                .into_iter()
+                                .map(|(mon, idx, entry)| {
+                                    format!(
+                                        "[{mon}] #{idx}  {}  {}",
+                                        entry.timestamp,
+                                        entry.path.display()
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        };
+                        IpcResponse {
+                            success: true,
+                            message: Some(message),
+                        }
+                    }
+                    IpcCommand::HistoryClear { monitor } => {
+                        let result = history_file.lock().and_then(|guard| {
+                            let mut store = guard.load();
+                            store.clear(monitor.as_deref());
+                            guard.save(&store)
+                        });
+                        match result {
+                            Ok(()) => IpcResponse {
+                                success: true,
+                                message: Some("history cleared".to_string()),
+                            },
+                            Err(err) => IpcResponse {
+                                success: false,
+                                message: Some(format!("failed to clear history: {err}")),
+                            },
+                        }
+                    }
+                    IpcCommand::HistoryRestore {
+                        index,
+                        monitor,
+                        effect,
+                        duration_ms,
+                    } => {
+                        let lookup = history_file
+                            .lock()
+                            .map_err(|err| format!("failed to read history: {err}"))
+                            .and_then(|guard| guard.load().get(monitor.as_deref(), index));
+                        let (target_mon, entry) = match lookup {
+                            Ok(pair) => pair,
+                            Err(err) => {
+                                return IpcResponse {
+                                    success: false,
+                                    message: Some(err),
+                                };
+                            }
+                        };
+                        let targets =
+                            snapshot_named_targets(&render_states_map, Some(&target_mon)).await;
+                        if targets.is_empty() {
+                            return IpcResponse {
+                                success: false,
+                                message: Some(format!("unknown monitor: {target_mon}")),
+                            };
+                        }
+                        let restore_effect = effect.unwrap_or_else(|| {
+                            crate::animation::Effect::Fade(crate::animation::FadeParams::default())
+                        });
+                        let dur_ms = duration_ms.unwrap_or(500);
+                        let history_limit = engine.lock().await.config.history.limit;
+                        let mut last_err = None;
+                        for (name, rs_arc) in &targets {
+                            let result = set_wallpaper_with_retry(
+                                rs_arc,
+                                &entry.path,
+                                &restore_effect,
+                                dur_ms,
+                                0,
+                            )
+                            .await;
+                            match result {
+                                Ok(()) => {
+                                    if let Err(err) = persist_wallpaper(name, &entry.path) {
+                                        last_err = Some(format!(
+                                            "wallpaper restored on {name}, but state persistence failed: {err}"
+                                        ));
+                                    }
+                                    let history_result = history_file.lock().and_then(|guard| {
+                                        let mut hist = guard.load();
+                                        hist.record(name, &entry.path, history_limit);
+                                        guard.save(&hist)
+                                    });
+                                    if let Err(err) = history_result {
+                                        last_err = Some(format!(
+                                            "wallpaper restored on {name}, but history persistence failed: {err}"
+                                        ));
+                                    }
+                                }
+                                Err(err) => {
+                                    last_err = Some(format!("restore failed on {name}: {err}"));
+                                }
+                            }
+                        }
+                        match last_err {
+                            Some(err) => IpcResponse {
+                                success: false,
+                                message: Some(err),
+                            },
+                            None => IpcResponse {
+                                success: true,
+                                message: Some(format!(
+                                    "restored {} on {target_mon}",
+                                    entry.path.display()
+                                )),
+                            },
+                        }
+                    }
                     IpcCommand::Restore {
                         monitor,
                         effect,
@@ -3552,26 +3900,30 @@ impl Daemon {
         });
 
         tokio::task::spawn_blocking(move || {
+            // the wayland event queue needs a blocking thread; all ipc and
+            // render work happens in tokio tasks alongside it.
             loop {
                 if let Err(e) = event_queue.blocking_dispatch(&mut wayland_state) {
                     eprintln!("Wayland dispatch error: {e:?}");
                     break;
                 }
             }
-            // The compositor connection is dead (e.g. the compositor exited
-            // or killed our layer surface with a protocol error). Rendering
+            // the compositor connection is dead (e.g. the compositor exited
+            // or killed our layer surface with a protocol error). rendering
             // can never recover, so exit and let the supervisor restart us.
             eprintln!("wallr: Wayland connection lost, exiting");
             std::process::exit(1);
         });
 
+        // park forever: the dispatch thread and ipc tasks keep the daemon
+        // alive, this task just holds the runtime open.
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
         }
     }
 
-    /// Creates a LayerSurface, wgpu Surface, and RenderState for a single
-    /// Wayland output.
+    /// creates a LayerSurface, wgpu Surface, and RenderState for a single
+    /// wayland output.
     #[allow(clippy::too_many_arguments)]
     async fn create_render_state_for_output(
         renderer: &std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<Renderer>>>>,
@@ -3580,6 +3932,7 @@ impl Daemon {
         qh: &QueueHandle<WaylandState>,
         output: &OutputInfo,
         config: &WallrConfig,
+        effects_config: Arc<std::sync::RwLock<crate::config::ImageEffectsConfig>>,
     ) -> Result<RenderState, DaemonError> {
         let wl_surface = wayland_state.compositor_state.create_surface(qh);
         let layer_surface = wayland_state.layer_shell.create_layer_surface(
@@ -3590,10 +3943,11 @@ impl Daemon {
             Some(&output.wl_output),
         );
         layer_surface.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
+        // -1 = don't reserve space for panels; we sit behind everything.
         layer_surface.set_exclusive_zone(-1);
         layer_surface.set_keyboard_interactivity(KeyboardInteractivity::None);
 
-        // Empty input region so clicks pass through to the desktop.
+        // empty input region so clicks pass through to the desktop.
         let empty_region = wayland_state.compositor.create_region(qh, ());
         layer_surface
             .wl_surface()
@@ -3604,13 +3958,17 @@ impl Daemon {
             .as_ref()
             .map(|viewporter| viewporter.get_viewport(layer_surface.wl_surface(), qh, ()));
         let scale_factor = if viewport.is_some() {
+            // with a viewport, logical sizing is the viewport's job - keep
+            // the buffer at 1:1 and let wp_viewport scale it.
             1
         } else if output.scale_factor > 0 {
+            // without one, the surface has to lie about its scale instead.
             output.scale_factor
         } else {
             1
         };
         layer_surface.wl_surface().set_buffer_scale(scale_factor);
+        // initial commit so the compositor sends a configure.
         layer_surface.commit();
         empty_region.destroy();
         if let Some(viewport) = viewport {
@@ -3621,6 +3979,9 @@ impl Daemon {
         let width = output.width;
         let height = output.height;
 
+        // the raw surface pointer is only valid while `layer_surface` is
+        // alive; it's stored in `surfaces` right below and the matching wl
+        // proxy clone goes into the render state.
         let raw_surface = layer_surface.wl_surface().id().as_ptr() as *mut std::ffi::c_void;
         let shm_surface = layer_surface.wl_surface().clone();
         wayland_state.surfaces.push((output_id, layer_surface));
@@ -3647,6 +4008,8 @@ impl Daemon {
             default_max_fps: clamp_max_fps(config.daemon.max_fps),
             scaling_mode: 0,
             current_effect: None,
+            image_effects: effects_config,
+            current_image_effects: None,
             last_wallpaper: None,
             last_wallpaper_source: None,
             pre_blank: None,
@@ -3670,9 +4033,10 @@ impl Daemon {
     }
 }
 
-/// Synchronous version of `Daemon::create_render_state_for_output` for hotplug.
-/// Reuses the existing adapter from the renderer instead of requesting a
-/// new one, avoiding the async requirement.
+/// synchronous version of `Daemon::create_render_state_for_output` for
+/// hotplug. reuses the existing adapter from the renderer instead of
+/// requesting a new one, avoiding the async requirement. the body is
+/// deliberately duplicated - wayland callbacks are sync and can't await.
 #[allow(clippy::too_many_arguments)]
 fn create_render_state_for_output_sync(
     renderer: &std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<Renderer>>>>,
@@ -3681,6 +4045,7 @@ fn create_render_state_for_output_sync(
     qh: &QueueHandle<WaylandState>,
     output: &OutputInfo,
     config: &WallrConfig,
+    effects_config: Arc<std::sync::RwLock<crate::config::ImageEffectsConfig>>,
 ) -> Result<RenderState, DaemonError> {
     let wl_surface = wayland_state.compositor_state.create_surface(qh);
     let layer_surface = wayland_state.layer_shell.create_layer_surface(
@@ -3747,6 +4112,8 @@ fn create_render_state_for_output_sync(
         default_max_fps: clamp_max_fps(config.daemon.max_fps),
         scaling_mode: 0,
         current_effect: None,
+        image_effects: effects_config,
+        current_image_effects: None,
         last_wallpaper: None,
         last_wallpaper_source: None,
         pre_blank: None,

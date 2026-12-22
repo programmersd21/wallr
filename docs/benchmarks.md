@@ -1,44 +1,44 @@
 # benchmarks
 
-The scripts cover separate workloads:
+the scripts cover separate workloads:
 
 ```sh
 ./scripts/benchmark-wallpapers.sh [image ...]
 ./scripts/benchmark-video.sh [video]
 ```
 
-Both benchmarks use dynamic FFmpeg by default. To require static linkage, set
+both benchmarks use dynamic ffmpeg by default. to require static linkage, set
 `BENCHMARK_FFMPEG_LINKAGE=static`; prepare the toolchain with
-`scripts/install-static-ffmpeg.sh` before building. Each script verifies the
-selected linkage and records it in the report. The wallpaper script also needs
-a live wayland session, `hyperfine`, and awww. It starts isolated Wallr and
-awww daemons with temporary state. Its switching rounds reset both daemons to
-another image before each timed request, so they measure a real switch rather
-than repeated no-op requests. The display is given
+`scripts/install-static-ffmpeg.sh` before building. each script verifies the
+selected linkage and records it in the report. the wallpaper script also needs
+a live wayland session, `hyperfine`, and awww. it starts isolated wallr and
+awww daemons with temporary wallpaper layers. its switching rounds reset both
+daemons to another image before each timed request, so they measure a real
+switch rather than repeated no-op requests. the display is given
 750 ms to settle before timing each switch, avoiding a benchmark-only burst of
-outstanding compositor buffers. The initial memory baseline is sampled after
-both daemons show the same image for five seconds. It reports command
-submission latency, daemon memory, and one-second process cpu samples. The
-report includes the RSS change from the settled baseline to show memory
-retained by the workload. Submission latency does not measure when the new
-image becomes visible. Set
+outstanding compositor buffers. the initial memory baseline is sampled after
+both daemons show the same image for five seconds. it reports command
+submission latency, daemon memory, and one-second process cpu samples. the
+report includes the rss change from the settled baseline to show memory
+retained by the workload. submission latency does not measure when the new
+image becomes visible. set
 `WALLR_BIN` and `WALLR_DAEMON_BIN` to choose the binaries; use
-`BENCHMARK_REPORT` to choose the report path. The script creates temporary
-wallpaper layers during the run and removes its daemons afterward. Systems
-without FFmpeg development libraries can use the static helper and point both
-override variables at the same verified static release build. The default
+`BENCHMARK_REPORT` to choose the report path. the script creates temporary
+wallpaper layers during the run and removes its daemons afterward. systems
+without ffmpeg development libraries can use the static helper and point both
+override variables at the same verified static release build. the default
 report path is `benchmarks/wallr-vs-awww.md`, so each run replaces the previous
 report; set `BENCHMARK_REPORT` only when a separate report is needed.
 
-Dynamic builds use the default Cargo features. Static builds add
-`--features static-ffmpeg`. The linkage variable selects and verifies the video
+dynamic builds use the default cargo features. static builds add
+`--features static-ffmpeg`. the linkage variable selects and verifies the video
 probe build; for wallpaper benchmarks it verifies the already-built daemon.
-Official release binaries remain statically linked.
+official release binaries remain statically linked.
 
-The video script runs `video_probe` with software, VAAPI, and NVDEC. It measures
+the video script runs `video_probe` with software, vaapi, and nvdec. it measures
 decoding, not compositor presentation, gpu rendering, or multi-monitor
-playback. Hardware results require a matching device and driver.
+playback. hardware results require a matching device and driver.
 
-Keep results with the host, compositor, gpu, driver, display layout, media,
-and software versions. Measurements from different machines are not directly
-comparable. One run does not establish a universal winner.
+keep results with the host, compositor, gpu, driver, display layout, media,
+and software versions. measurements from different machines are not directly
+comparable. one run does not establish a universal winner.
