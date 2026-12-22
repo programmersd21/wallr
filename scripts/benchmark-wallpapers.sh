@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
+# comparable local benchmark for a live wayland session: times wallr against
+# awww for the same wallpaper switches and samples their ram/cpu.
+# usage: scripts/benchmark-wallpapers.sh [image ...]
 set -euo pipefail
-
-# Comparable local benchmark for a live Wayland session.
-# Usage: scripts/benchmark-wallpapers.sh [image ...]
 
 if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
     cat <<'USAGE'
 Usage: scripts/benchmark-wallpapers.sh [IMAGE ...]
 
-Compare the local release Wallr daemon with awww in a live Wayland session.
+Compare the local release wallr daemon with awww in a live Wayland session.
 Dynamic FFmpeg is the default. Set BENCHMARK_FFMPEG_LINKAGE=static to require
 a statically linked FFmpeg build.
 Reports are written to benchmarks/ as readable Markdown tables.
 
 Environment:
-  WALLR_BIN                 Wallr release binary override
-  WALLR_DAEMON_BIN          Wallr daemon binary override
+  WALLR_BIN                 wallr release binary override
+  WALLR_DAEMON_BIN          wallr daemon binary override
   BENCHMARK_FFMPEG_LINKAGE  dynamic (default) or static
   BENCHMARK_REPORT          Explicit Markdown report path
   BENCHMARK_INCLUDE_ANIMATED=0  Skip GIF measurements
@@ -27,22 +27,27 @@ if [[ -z "${WAYLAND_DISPLAY:-}" || -z "${XDG_RUNTIME_DIR:-}" ]]; then
     echo "error: a live Wayland session is required" >&2
     exit 2
 fi
+# both tools must actually be on this machine - hyperfine does the timing,
+# awww is the thing we compare against.
 command -v hyperfine >/dev/null || { echo "error: hyperfine is required" >&2; exit 2; }
 command -v awww >/dev/null || { echo "error: awww is required" >&2; exit 2; }
 command -v awww-daemon >/dev/null || { echo "error: awww-daemon is required" >&2; exit 2; }
 
 root_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+# clock ticks per second: needed to turn /proc cpu jiffies into a percentage.
 clk_tck=$(getconf CLK_TCK)
 wallr_bin=${WALLR_BIN:-"$root_dir/target/release/wallr"}
 wallr_daemon_bin=${WALLR_DAEMON_BIN:-"$root_dir/target/release/wallr-daemon"}
-[[ -x "$wallr_bin" ]] || { echo "error: build Wallr release first: $wallr_bin" >&2; exit 2; }
-[[ -x "$wallr_daemon_bin" ]] || { echo "error: build Wallr daemon release first: $wallr_daemon_bin" >&2; exit 2; }
+# release builds only: a debug build would make the numbers meaningless.
+[[ -x "$wallr_bin" ]] || { echo "error: build wallr release first: $wallr_bin" >&2; exit 2; }
+[[ -x "$wallr_daemon_bin" ]] || { echo "error: build wallr daemon release first: $wallr_daemon_bin" >&2; exit 2; }
 command -v readelf >/dev/null || { echo "error: readelf is required to verify static FFmpeg linkage" >&2; exit 2; }
 ffmpeg_linkage=${BENCHMARK_FFMPEG_LINKAGE:-dynamic}
 case "$ffmpeg_linkage" in
     dynamic|static) ;;
     *) echo "error: BENCHMARK_FFMPEG_LINKAGE must be dynamic or static" >&2; exit 2 ;;
 esac
+# don't take the build flags' word for it: inspect what the daemon really links.
 dynamic_section=$(readelf -d "$wallr_daemon_bin" 2>/dev/null) || {
     echo "error: could not inspect daemon dynamic dependencies" >&2
     exit 2
@@ -69,8 +74,10 @@ mkdir -p "$root_dir/benchmarks"
 timestamp=$(date -u +%Y%m%d-%H%M%S)
 report_file=${BENCHMARK_REPORT:-"$root_dir/benchmarks/wallr-vs-awww.md"}
 mkdir -p "$(dirname "$report_file")"
+# the report is written to a tmp file and only moved into place when the run
+# succeeds - a crashed run never clobbers a good report (see the trap below).
 report_tmp="$report_file.tmp.$$"
-# Isolate the benchmark daemon from any installed/user-managed Wallr daemon.
+# Isolate the benchmark daemon from any installed/user-managed wallr daemon.
 # The override is consumed by both the daemon and its local CLI clients.
 export WALLR_SOCKET="${WALLR_SOCKET:-$XDG_RUNTIME_DIR/wallr-benchmark-$timestamp.sock}"
 awww_namespace="wallr-benchmark-$timestamp"
@@ -78,6 +85,8 @@ local_cache_dir=$(mktemp -d "${TMPDIR:-/tmp}/wallr-benchmark-cache.XXXXXX")
 # Do not restore the user's last wallpaper into this daemon. A differently
 # sized saved image can initialize wgpu and contaminate static-path memory data.
 export XDG_CACHE_HOME="$local_cache_dir"
+# runs on every exit: stop the daemons we started, remove the socket, cache
+# and logs, and publish the report only if the script's exit status is 0.
 cleanup_report() {
     local status=$?
     if [[ -n "${local_daemon_pid:-}" ]] && kill -0 "$local_daemon_pid" 2>/dev/null; then
@@ -92,9 +101,12 @@ cleanup_report() {
         rm -rf -- "$local_cache_dir"
     fi
     if ((status == 0)); then
+        # success: publish the report and echo it to the terminal (fd 3).
         mv -f "$report_tmp" "$report_file"
         cat "$report_file" >&3
     else
+        # failure: show whatever was written so far, but keep it out of
+        # benchmarks/ so a broken run isn't mistaken for a result.
         cat "$report_tmp" >&3 2>/dev/null || true
         rm -f "$report_tmp"
     fi
@@ -108,9 +120,11 @@ cleanup_report() {
 }
 trap cleanup_report EXIT
 
+# fd 3 is the user's terminal; everything below goes into the report instead.
+# that way the whole script body can just `echo` markdown.
 exec 3>&1
 exec >"$report_tmp" 2>&1
-echo "# Wallr vs awww benchmark"
+echo "# wallr vs awww benchmark"
 echo
 echo "> Local release-build comparison of wallpaper switching performance."
 echo "> Latency is command submission time, not measured presentation time."
@@ -118,13 +132,13 @@ echo "> Lower latency, RAM, and CPU values are better."
 echo
 echo "- Date (UTC): $(date -u '+%Y-%m-%d %H:%M:%S')"
 echo "- Host: $(hostname)"
-printf -- '- Wallr client binary: `%s`\n' "$wallr_bin"
+printf -- '- wallr client binary: `%s`\n' "$wallr_bin"
 printf -- '- Benchmark IPC socket: `%s`\n' "$WALLR_SOCKET"
 printf -- '- awww namespace: `%s`\n' "$awww_namespace"
-echo "- Wallr version: $($wallr_bin --version 2>/dev/null || echo unknown)"
+echo "- wallr version: $($wallr_bin --version 2>/dev/null || echo unknown)"
 echo "- awww version: $(awww --version 2>/dev/null || echo unknown)"
 echo "- Wayland display: ${WAYLAND_DISPLAY:-unknown}"
-printf -- '- Wallr daemon FFmpeg linkage: %s\n' "$ffmpeg_linkage"
+printf -- '- wallr daemon FFmpeg linkage: %s\n' "$ffmpeg_linkage"
 echo "- Memory baseline: sampled after both daemons showed the same image for 5 seconds"
 echo
 echo
@@ -133,7 +147,7 @@ echo
 echo "- **Latency:** time required to submit a wallpaper change."
 echo "- **RAM:** resident memory used by the daemon, shown in MiB."
 echo "- **CPU:** average process CPU use over a one-second sample."
-echo "- **Relative:** how much slower the second command was than Wallr."
+echo "- **Relative:** how much slower the second command was than wallr."
 echo "- **Verdict:** a winner is reported only for the workload actually measured."
 echo "- **Winner:** every step ends with a 🏆 winner line so you can skim the report."
 echo
@@ -150,6 +164,8 @@ if [[ ! -s "$initial_image" || "$initial_image" == "${images[0]}" ]]; then
     initial_image="${images[0]}"
 fi
 
+# first arg isn't necessarily a wallpaper under test - it may be the gif
+# alternate. range 01..06 is hardcoded because those are the bundled samples.
 alternate_image() {
     local target=$1 candidate
     for candidate in "$root_dir"/samples/image_0{1..6}.png; do
@@ -162,6 +178,8 @@ alternate_image() {
 }
 
 wallr_pid=""
+# only reuse an already-running daemon if it is the exact release binary we're
+# benchmarking - otherwise start our own isolated one below.
 if [[ -S "$WALLR_SOCKET" ]] && "$wallr_bin" ipc status >/dev/null 2>&1; then
     for candidate in $(pgrep -x wallr-daemon || true); do
         executable=$(readlink -f "/proc/$candidate/exe" 2>/dev/null || true)
@@ -176,6 +194,7 @@ if [[ -z "$wallr_pid" ]]; then
     local_log=$(mktemp)
     "$wallr_daemon_bin" >"$local_log" 2>&1 &
     local_daemon_pid=$!
+    # poll the socket: the daemon is ready when it answers, not before.
     for _ in {1..50}; do
         if "$wallr_bin" ipc status >/dev/null 2>&1; then
             wallr_pid=$local_daemon_pid
@@ -192,10 +211,13 @@ if [[ -z "$wallr_pid" ]]; then
     fi
 fi
 wallr_executable=$(readlink -f "/proc/$wallr_pid/exe")
-printf -- '- Wallr daemon binary: `%s`\n' "$wallr_executable"
-printf -- '- Wallr daemon target: `%s`\n' "$wallr_daemon_bin"
-[[ -n "$wallr_pid" ]] || { echo "error: Wallr daemon is not running" >&2; exit 2; }
+printf -- '- wallr daemon binary: `%s`\n' "$wallr_executable"
+printf -- '- wallr daemon target: `%s`\n' "$wallr_daemon_bin"
+[[ -n "$wallr_pid" ]] || { echo "error: wallr daemon is not running" >&2; exit 2; }
 awww_log=$(mktemp)
+# --no-cache so awww starts from nothing, and a private namespace so it can't
+# interfere with a real awww daemon; the wrapper below adds --namespace to
+# every awww call.
 awww-daemon --no-cache --namespace "$awww_namespace" >"$awww_log" 2>&1 &
 awww_daemon_pid=$!
 awww_pid=$awww_daemon_pid
@@ -214,7 +236,7 @@ if ! kill -0 "$awww_daemon_pid" 2>/dev/null || ! awww query --namespace "$awww_n
     exit 2
 fi
 
-# Put both daemons into the same settled state before sampling. Wallr may
+# Put both daemons into the same settled state before sampling. wallr may
 # restore a cached wallpaper during startup; awww is started with --no-cache,
 # so sampling before sending it the same image would compare an active
 # compositor buffer with an empty daemon rather than equivalent workloads.
@@ -233,9 +255,13 @@ process_row() {
 }
 
 process_cpu_ticks() {
+    # utime + stime (fields 14 and 15) in clock ticks. the comm field can
+    # contain spaces, so strip up to the last ')' before counting fields.
     awk '{sub(/^.*\) /, ""); print $12 + $13}' "/proc/$1/stat" 2>/dev/null || echo 0
 }
 
+# samples both daemons' cpu use over one wall-clock second and sets the
+# wallr_cpu/awww_cpu globals (percent, one decimal).
 sample_cpu_usage() {
     local wallr_before awww_before wallr_after awww_after start_ns end_ns elapsed_ns
     wallr_before=$(process_cpu_ticks "$wallr_pid")
@@ -252,6 +278,8 @@ sample_cpu_usage() {
 
 sample_memory() {
     local label=$1 pid=$2
+    # smaps_rollup is one file instead of walking every mapping, but it needs
+    # access to the process - an unavailable row beats failing the benchmark.
     if [[ ! -r "/proc/$pid/smaps_rollup" ]]; then
         echo "| $label | unavailable | unavailable | unavailable | unavailable | unavailable |"
         return 0
@@ -273,7 +301,7 @@ sample_memory() {
 print_memory_table() {
     echo "| Program | RSS (MiB) | PSS (MiB) | Anonymous (MiB) | Private (MiB) | Non-anonymous RSS (MiB) |"
     echo "|:--|--:|--:|--:|--:|--:|"
-    sample_memory Wallr "$wallr_pid"
+    sample_memory wallr "$wallr_pid"
     sample_memory awww "$awww_pid"
 }
 
@@ -283,12 +311,15 @@ process_rss_kib() {
 
 print_rss_change() {
     local program=$1 baseline=$2 current=$3 delta sign
+    # a missing/unreadable sample is not zero - say "unavailable" instead of
+    # pretending the daemon uses no memory.
     if [[ ! "$baseline" =~ ^[0-9]+$ || ! "$current" =~ ^[0-9]+$ ]] \
         || ((baseline == 0 || current == 0)); then
         echo "| $program | unavailable |"
         return
     fi
     delta=$((current - baseline))
+    # print the sign ourselves so a drop (-) reads the same as a rise (+).
     sign="+"
     if ((delta < 0)); then
         sign="-"
@@ -298,13 +329,15 @@ print_rss_change() {
         'BEGIN { printf "| %s | %s%.1f MiB |\n", program, sign, delta / 1024 }'
 }
 
+# win counters are globals: each round updates them and the final summary
+# tallies them, so "overall winner" is rounds won, not a metric average.
 wallr_round_wins=0
 awww_round_wins=0
 tied_rounds=0
 
-# Parse a hyperfine --export-markdown table and print a one-line 🏆 winner.
-# Expects two data rows (Wallr vs awww) with a Mean column sharing one unit.
-# Prints the winner line and updates the running win counters.
+# parse a hyperfine --export-markdown table and print a one-line 🏆 winner.
+# expects two data rows (wallr vs awww) with a mean column sharing one unit.
+# prints the winner line and updates the running win counters.
 announce_latency_winner() {
     local table=$1
     local wallr_mean="" awww_mean="" unit="ms"
@@ -330,18 +363,19 @@ announce_latency_winner() {
 
     if [[ "$wallr_mean" == "$awww_mean" ]]; then
         tied_rounds=$((tied_rounds + 1))
-        echo "> 🤝 Winner: tie; Wallr and awww both averaged ${wallr_mean} ${unit}."
+        echo "> 🤝 Winner: tie; wallr and awww both averaged ${wallr_mean} ${unit}."
     elif [[ "$faster" == "wallr" ]]; then
         wallr_round_wins=$((wallr_round_wins + 1))
-        echo "> 🏆 Winner: Wallr: ${ratio}× faster than awww (${wallr_mean} ${unit} vs ${awww_mean} ${unit})."
+        echo "> 🏆 Winner: wallr: ${ratio}× faster than awww (${wallr_mean} ${unit} vs ${awww_mean} ${unit})."
     else
         awww_round_wins=$((awww_round_wins + 1))
-        echo "> 🏆 Winner: awww: ${ratio}× faster than Wallr (${awww_mean} ${unit} vs ${wallr_mean} ${unit})."
+        echo "> 🏆 Winner: awww: ${ratio}× faster than wallr (${awww_mean} ${unit} vs ${wallr_mean} ${unit})."
     fi
 }
 
-# Compare current RSS of both daemons and print a one-line 🏆 winner.
-# Args: human-readable context label (e.g. "idle baseline")
+# compare current rss of both daemons and print a one-line 🏆 winner, plus the
+# cpu sample it was taken next to.
+# args: human-readable context label (e.g. "idle baseline")
 announce_resource_winner() {
     local context=$1 wallr_cpu=$2 awww_cpu=$3
     local wallr_rss awww_rss
@@ -367,14 +401,16 @@ announce_resource_winner() {
         echo "> 🤝 Winner ($context RAM): tie; both use ${wallr_mib} MiB."
     elif ((wallr_rss < awww_rss)); then
         wallr_round_wins=$((wallr_round_wins + 1))
-        echo "> 🏆 Winner ($context RAM): Wallr: ${ratio}× leaner than awww (${wallr_mib} MiB vs ${awww_mib} MiB)."
+        echo "> 🏆 Winner ($context RAM): wallr: ${ratio}× leaner than awww (${wallr_mib} MiB vs ${awww_mib} MiB)."
     else
         awww_round_wins=$((awww_round_wins + 1))
-        echo "> 🏆 Winner ($context RAM): awww: ${ratio}× leaner than Wallr (${awww_mib} MiB vs ${wallr_mib} MiB)."
+        echo "> 🏆 Winner ($context RAM): awww: ${ratio}× leaner than wallr (${awww_mib} MiB vs ${wallr_mib} MiB)."
     fi
-    echo "> ℹ️ CPU sample ($context): Wallr ${wallr_cpu}% vs awww ${awww_cpu}% (one-second process CPU time)."
+    echo "> ℹ️ CPU sample ($context): wallr ${wallr_cpu}% vs awww ${awww_cpu}% (one-second process CPU time)."
 }
 
+# runs one hyperfine comparison: `prepare` before every run, then each command
+# in turn. the 90s timeout keeps a wedged compositor from hanging the bench.
 run_table() {
     local warmup=$1 runs=$2 prepare=$3
     shift 3
@@ -383,6 +419,7 @@ run_table() {
     timeout --foreground 90s hyperfine --warmup "$warmup" --runs "$runs" \
         --prepare "$prepare" \
         --export-markdown "$table" "$@" >/dev/null 2>&1
+    # hide the absolute path of the binary in the report - it differs per machine.
     sed "s|$wallr_bin|wallr|g" "$table"
     echo
     announce_latency_winner "$table"
@@ -391,15 +428,17 @@ run_table() {
 
 echo "## 📊 Daemon baseline"
 echo
+# cpu first (it sleeps a second), then memory - both before any workload.
 sample_cpu_usage
 echo "| Program | RAM (MiB) | CPU | Threads |"
 echo "|:--|--:|--:|--:|"
-process_row Wallr "$wallr_pid" "$wallr_cpu"
+process_row wallr "$wallr_pid" "$wallr_cpu"
 process_row awww "$awww_pid" "$awww_cpu"
 echo
 print_memory_table
 echo
 announce_resource_winner "idle baseline" "$wallr_cpu" "$awww_cpu"
+# remember the settled rss so the post-workload section can show the delta.
 wallr_baseline_rss=$(process_rss_kib "$wallr_pid")
 awww_baseline_rss=$(process_rss_kib "$awww_pid")
 
@@ -419,9 +458,11 @@ echo "## 🚀 Zero-duration static path"
 echo
 echo 'Each timed command switches from a different static image with transitions disabled.'
 echo '🏆 The fastest mean latency wins this round.'
-echo 'Wallr uses `wl_shm` when the output has not used the GPU presentation path; otherwise it preserves the GPU surface protocol for compositor compatibility.'
+echo 'wallr uses `wl_shm` when the output has not used the GPU presentation path; otherwise it preserves the GPU surface protocol for compositor compatibility.'
 echo
 first_alternate=$(alternate_image "${images[0]}")
+# prepare: put both daemons on a *different* image before each timed run, so
+# every run really does a switch; the sleep lets it settle.
 switch_prepare="$wallr_bin set '$first_alternate' --duration 0 --no-theme && awww img --namespace '$awww_namespace' '$first_alternate' && sleep 0.75"
 run_table 2 20 "$switch_prepare" \
     "$wallr_bin set '${images[0]}' --duration 0 --no-theme" \
@@ -442,6 +483,8 @@ for image in "${images[@]}"; do
         "awww img --namespace '$awww_namespace' '$image'"
 done
 
+# gif round is optional: only with the sample present and not disabled via
+# BENCHMARK_INCLUDE_ANIMATED=0.
 if [[ "${BENCHMARK_INCLUDE_ANIMATED:-1}" != 0 && -s "$root_dir/samples/extra.gif" ]]; then
     echo
     echo "## 🎞️ Animated GIF submission latency"
@@ -471,7 +514,7 @@ echo
 sample_cpu_usage
 echo "| Program | RAM (MiB) | CPU | Threads |"
 echo "|:--|--:|--:|--:|"
-process_row Wallr "$wallr_pid" "$wallr_cpu"
+process_row wallr "$wallr_pid" "$wallr_cpu"
 process_row awww "$awww_pid" "$awww_cpu"
 echo
 print_memory_table
@@ -480,7 +523,7 @@ echo "RSS change from the settled baseline after the switching workload:"
 echo
 echo "| Program | RSS change |"
 echo "|:--|--:|"
-print_rss_change Wallr "$wallr_baseline_rss" "$(process_rss_kib "$wallr_pid")"
+print_rss_change wallr "$wallr_baseline_rss" "$(process_rss_kib "$wallr_pid")"
 print_rss_change awww "$awww_baseline_rss" "$(process_rss_kib "$awww_pid")"
 echo
 announce_resource_winner "post-workload" "$wallr_cpu" "$awww_cpu"
@@ -490,13 +533,13 @@ echo
 echo "| Check | Result |"
 echo "|:--|:--|"
 if kill -0 "$wallr_pid" 2>/dev/null; then
-    echo "| Wallr release daemon after workload | running |"
+    echo "| wallr release daemon after workload | running |"
 else
-    echo "| Wallr release daemon after workload | stopped unexpectedly |"
+    echo "| wallr release daemon after workload | stopped unexpectedly |"
 fi
 if [[ -n "${local_log:-}" && -s "$local_log" ]]; then
     echo
-    echo "Wallr daemon log (last 40 lines):"
+    echo "wallr daemon log (last 40 lines):"
     echo
     echo '```text'
     tail -n 40 "$local_log"
@@ -505,18 +548,19 @@ fi
 echo
 echo "## 🏁 Measured result"
 echo
+# one round per table; a tie counts for neither side.
 if ((wallr_round_wins > awww_round_wins)); then
-    echo "> 🏆 Overall winner: Wallr: ${wallr_round_wins} round(s) won vs ${awww_round_wins} for awww (${tied_rounds} tied)."
+    echo "> 🏆 Overall winner: wallr: ${wallr_round_wins} round(s) won vs ${awww_round_wins} for awww (${tied_rounds} tied)."
 elif ((awww_round_wins > wallr_round_wins)); then
-    echo "> 🏆 Overall winner: awww: ${awww_round_wins} round(s) won vs ${wallr_round_wins} for Wallr (${tied_rounds} tied)."
+    echo "> 🏆 Overall winner: awww: ${awww_round_wins} round(s) won vs ${wallr_round_wins} for wallr (${tied_rounds} tied)."
 elif (((wallr_round_wins + awww_round_wins + tied_rounds) > 0)); then
     echo "> 🤝 Overall result: tie: ${wallr_round_wins} round(s) each (${tied_rounds} tied)."
 else
     echo "> ⚠️ Overall winner: could not be determined."
 fi
 echo
-echo "Wallr and awww are optimized for different trade-offs. This run measures"
-echo "Wallr's switching latency against awww's switching latency. It does not"
+echo "wallr and awww are optimized for different trade-offs. This run measures"
+echo "wallr's switching latency against awww's switching latency. It does not"
 echo "establish a universal winner across all GPUs, compositors, resolutions,"
 echo "idle states, animated images, or video formats."
 echo

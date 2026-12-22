@@ -10,16 +10,19 @@ use wallr_common::effect::{Effect, FadeParams};
 use wallr_core::ipc::{IpcCommand, IpcResponse, send_ipc_command};
 use wallr_core::wallpaper::{DiagnosticStatus, WallpaperEngine};
 
-/// Upper bound for `wallr set -` input. It is read before any format
+/// upper bound for `wallr set -` input. it is read before any format
 /// detection or staging, so an endless pipe must not grow memory without
 /// limit.
 const MAX_STDIN_BYTES: u64 = 256 * 1024 * 1024;
 
+/// looks up a dot-separated key ("daemon.socket") in the yaml tree.
 fn config_value<'a>(value: &'a serde_yaml::Value, key: &str) -> Option<&'a serde_yaml::Value> {
     key.split('.')
         .try_fold(value, |current, part| current.get(part))
 }
 
+// writes a dotted key too, but only if it already exists: a typo'd key is an
+// error, not a new yaml branch that silently does nothing.
 fn set_config_value(
     value: &mut serde_yaml::Value,
     key: &str,
@@ -43,6 +46,8 @@ fn set_config_value(
     Ok(())
 }
 
+// unwraps a daemon response into a Result: success is Ok, everything else is
+// an error carrying the daemon's message.
 fn ensure_response(response: IpcResponse) -> anyhow::Result<IpcResponse> {
     if response.success {
         Ok(response)
@@ -56,6 +61,9 @@ fn ensure_response(response: IpcResponse) -> anyhow::Result<IpcResponse> {
     }
 }
 
+// the daemon speaks plain text, so color is guessed from the shape of each
+// line: error-ish lines go red, "label: value" gets a cyan label, the rest is
+// green. indentation is preserved.
 fn print_cli_message(message: &str) {
     for line in message.trim_end().lines() {
         let trimmed = line.trim_start();
@@ -76,8 +84,8 @@ fn print_cli_message(message: &str) {
     }
 }
 
-/// Combine CLI `--effect`/override flags into the transition effect.
-/// With no `--effect` flag the default is a plain linear crossfade,
+/// combine cli `--effect`/override flags into the transition effect.
+/// with no `--effect` flag the default is a plain linear crossfade,
 /// matching awww's default `simple` feel; explicit `-e fade` keeps polish.
 fn pick_effect(effect_args: &EffectArgs) -> anyhow::Result<(Effect, Option<u32>)> {
     effect_args.validate().map_err(anyhow::Error::msg)?;
@@ -85,6 +93,8 @@ fn pick_effect(effect_args: &EffectArgs) -> anyhow::Result<(Effect, Option<u32>)
         easing: wallr_common::effect::Easing::Linear,
         ..FadeParams::default()
     }));
+    // duration is parsed here rather than by clap because "700ms"/"1.2s" are
+    // a custom format; u32::try_from catches absurdly long ones.
     let duration_ms = effect_args
         .duration
         .as_deref()
@@ -102,6 +112,8 @@ fn pick_effect(effect_args: &EffectArgs) -> anyhow::Result<(Effect, Option<u32>)
     Ok((effect, duration_ms))
 }
 
+// magic-byte sniffing for stdin images - the extension matters because the
+// daemon picks its gif/static/video pipeline by extension.
 fn detect_image_extension(bytes: &[u8]) -> &'static str {
     if bytes.starts_with(b"GIF8") {
         "gif"
@@ -112,12 +124,16 @@ fn detect_image_extension(bytes: &[u8]) -> &'static str {
     } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         "webp"
     } else {
-        // Let the image decoder report the actual format. PNG is the common
+        // let the image decoder report the actual format. png is the common
         // screenshot format and is also what grim emits.
         "png"
     }
 }
 
+// writes stdin bytes to a private temp file and returns its path. the name is
+// pid + nanos + attempt, opened with create_new so concurrent wallr processes
+// can never share (or clobber) one file. the caller deletes it after the ipc
+// round trip.
 fn stage_stdin(bytes: &[u8], extension: &str) -> anyhow::Result<std::path::PathBuf> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
@@ -154,6 +170,8 @@ fn stage_stdin(bytes: &[u8], extension: &str) -> anyhow::Result<std::path::PathB
     }
 }
 
+// builds the command for the sibling wallr-daemon binary (same directory as
+// this executable). used both to auto-start the daemon and for `wallr daemon`.
 fn daemon_command(
     config_path: Option<&std::path::Path>,
     max_fps: Option<u32>,
@@ -177,6 +195,8 @@ fn daemon_command(
     Ok(command)
 }
 
+// rewrites clap's help template, recursively, for every subcommand. the
+// default template is fine for --help but this one matches the manual.
 fn help_command(command: clap::Command) -> clap::Command {
     command
         .help_template(
@@ -198,9 +218,9 @@ fn parse_cli() -> WallrCli {
     WallrCli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit())
 }
 
-// All decoding, rendering, and filesystem work is dispatched through
+// all decoding, rendering, and filesystem work is dispatched through
 // `spawn_blocking`; a current-thread scheduler avoids keeping one idle async
-// worker per CPU in the long-lived daemon and keeps the IPC-only CLI light.
+// worker per cpu in the long-lived daemon and keeps the ipc-only cli light.
 fn main() {
     let cli = parse_cli();
     let result = if matches!(
@@ -209,10 +229,13 @@ fn main() {
             subcommand: ConfigCommands::Path
         }
     ) {
+        // handled before any runtime or config loading - it just prints a path.
         let path = cli.config.clone().unwrap_or_else(config::config_path);
         println!("{}", path.display().to_string().cyan());
         return;
     } else if let Commands::Daemon { max_fps } = &cli.command {
+        // run the daemon in the foreground and wait for it: this process is
+        // just the launcher, the daemon subcommand owns the terminal.
         daemon_command(cli.config.as_deref(), *max_fps, cli.verbose, cli.quiet)
             .and_then(|mut command| command.status().map_err(Into::into))
             .and_then(|status| {
@@ -239,6 +262,8 @@ fn main() {
 }
 
 async fn async_main(cli: WallrCli) -> Result<()> {
+    // default is off: a wallpaper cli shouldn't spam the terminal. -v is
+    // debug, -vv trace, -q errors only.
     let filter = if cli.quiet {
         "wallr=error"
     } else if cli.verbose > 1 {
@@ -287,6 +312,7 @@ async fn async_main(cli: WallrCli) -> Result<()> {
             effect_args,
         } => {
             let socket_path = config::expand_path(&config.daemon.socket)?;
+            // a successful connect is the only reliable "is it up" check.
             let daemon_running = tokio::net::UnixStream::connect(&socket_path).await.is_ok();
 
             if !daemon_running {
@@ -296,12 +322,14 @@ async fn async_main(cli: WallrCli) -> Result<()> {
                          start it with `wallr daemon`"
                     );
                 }
+                // start it detached: the daemon outlives this cli invocation.
                 let _ = daemon_command(config_path_owned.as_deref(), None, 0, false)?
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
                     .spawn()?;
 
+                // poll the socket instead of guessing at a startup delay.
                 let mut waited = 0u64;
                 loop {
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -320,9 +348,9 @@ async fn async_main(cli: WallrCli) -> Result<()> {
 
             let (effect, duration_ms) = pick_effect(&effect_args)?;
 
-            // A `-` path reads image bytes from stdin (like `awww img -`),
+            // a `-` path reads image bytes from stdin (like `awww img -`),
             // staging them in a private temp file: downstream code paths key
-            // GIF/static decoding off the file extension.
+            // gif/static decoding off the file extension.
             let (path, staged) = if path.as_os_str() == "-" {
                 use std::io::Read;
                 let mut bytes = Vec::new();
@@ -340,6 +368,9 @@ async fn async_main(cli: WallrCli) -> Result<()> {
             } else {
                 (path, false)
             };
+            // the daemon wants an absolute path; one that can't be
+            // canonicalized (already deleted?) is sent as-is and will fail
+            // there with a better message.
             let canonical_path = path.canonicalize().unwrap_or_else(|_| path.clone());
             let response = send_ipc_command(
                 socket_path,
@@ -356,6 +387,8 @@ async fn async_main(cli: WallrCli) -> Result<()> {
             )
             .await;
             if staged {
+                // the ipc call above has finished, so the daemon is done
+                // reading it.
                 let _ = std::fs::remove_file(&path);
             }
             ensure_response(response?)?;
@@ -381,6 +414,8 @@ async fn async_main(cli: WallrCli) -> Result<()> {
                 );
             }
             println!();
+            // fails are the only thing that makes doctor exit non-zero -
+            // warns are informational.
             if report.has_failures() {
                 std::process::exit(1);
             }
@@ -400,12 +435,17 @@ async fn async_main(cli: WallrCli) -> Result<()> {
                 }
             }
             ConfigCommands::Set { key, value } => {
+                // edit the file in place if it exists, otherwise materialize
+                // the full default config first - so the new file is complete,
+                // not just the one key.
                 let path = cli.config.clone().unwrap_or_else(config::config_path);
                 let mut yaml: serde_yaml::Value = if path.exists() {
                     serde_yaml::from_str(&std::fs::read_to_string(&path)?)?
                 } else {
                     serde_yaml::to_value(&config)?
                 };
+                // try to parse the value as yaml (numbers, bools), fall back
+                // to a plain string.
                 let replacement: serde_yaml::Value =
                     serde_yaml::from_str(&value).unwrap_or(serde_yaml::Value::String(value));
                 set_config_value(&mut yaml, &key, replacement)?;
@@ -420,6 +460,7 @@ async fn async_main(cli: WallrCli) -> Result<()> {
         Commands::Reload => {
             let socket_path = config::expand_path(&config.daemon.socket)?;
             if tokio::net::UnixStream::connect(&socket_path).await.is_ok() {
+                // daemon is up: it reloads and applies live values.
                 let response =
                     ensure_response(send_ipc_command(socket_path, IpcCommand::Reload).await?)?;
                 println!(
@@ -431,9 +472,110 @@ async fn async_main(cli: WallrCli) -> Result<()> {
                     print_cli_message(&msg);
                 }
             } else {
+                // no daemon: just run the reload hooks so the user's
+                // remaining apps still pick up the new theme.
                 let engine = WallpaperEngine::new(config)?;
                 tokio::task::spawn_blocking(move || engine.reload_blocking()).await??;
                 println!("{} configuration and hooks reloaded", "✓".green());
+            }
+        }
+
+        Commands::History {
+            limit,
+            monitor,
+            subcommand,
+        } => {
+            let socket_path = config::expand_path(&config.daemon.socket)?;
+            let daemon_running = tokio::net::UnixStream::connect(&socket_path).await.is_ok();
+            // reading and clearing work with or without a daemon: the file is
+            // shared and flock-protected either way. restore needs one.
+            match subcommand {
+                None => {
+                    if daemon_running {
+                        let response = ensure_response(
+                            send_ipc_command(
+                                socket_path,
+                                IpcCommand::HistoryList {
+                                    monitor,
+                                    limit: Some(limit),
+                                },
+                            )
+                            .await?,
+                        )?;
+                        if let Some(msg) = response.message {
+                            println!("{msg}");
+                        }
+                    } else {
+                        let history = wallr_core::history::HistoryFile::open(
+                            wallr_core::history::HistoryStore::default_path(),
+                        )?;
+                        let guard = history.lock()?;
+                        let store = guard.load();
+                        let entries = store.list(monitor.as_deref(), limit);
+                        if entries.is_empty() {
+                            println!("no wallpaper history");
+                        } else {
+                            for (mon, idx, entry) in entries {
+                                println!(
+                                    "[{mon}] #{idx}  {}  {}",
+                                    entry.timestamp,
+                                    entry.path.display()
+                                );
+                            }
+                        }
+                    }
+                }
+                Some(wallr_common::cli::HistoryCommands::Restore {
+                    index,
+                    monitor: restore_monitor,
+                    effect_args,
+                }) => {
+                    let (effect, duration_ms) = pick_effect(&effect_args)?;
+                    // the monitor can come from either the parent command
+                    // (`wallr history -m X restore N`) or the subcommand.
+                    let target_monitor = restore_monitor.or(monitor);
+                    let response = ensure_response(
+                        send_ipc_command(
+                            socket_path,
+                            IpcCommand::HistoryRestore {
+                                index,
+                                monitor: target_monitor,
+                                effect: Some(effect),
+                                duration_ms,
+                            },
+                        )
+                        .await?,
+                    )?;
+                    if let Some(msg) = response.message {
+                        print_cli_message(&msg);
+                    }
+                    println!("{} restored wallpaper from history", "✓".green().bold());
+                }
+                Some(wallr_common::cli::HistoryCommands::Clear {
+                    monitor: clear_monitor,
+                }) => {
+                    let target_monitor = clear_monitor.or(monitor);
+                    if daemon_running {
+                        ensure_response(
+                            send_ipc_command(
+                                socket_path,
+                                IpcCommand::HistoryClear {
+                                    monitor: target_monitor,
+                                },
+                            )
+                            .await?,
+                        )?;
+                    } else {
+                        let history = wallr_core::history::HistoryFile::open(
+                            wallr_core::history::HistoryStore::default_path(),
+                        )?;
+                        let guard = history.lock()?;
+                        let mut store = guard.load();
+                        store.clear(target_monitor.as_deref());
+                        guard.save(&store)?;
+                    }
+                    println!("{} wallpaper history cleared", "✓".green().bold());
+                }
             }
         }
 
@@ -490,6 +632,7 @@ async fn async_main(cli: WallrCli) -> Result<()> {
                 IpcCommands::Status => IpcCommand::Status,
                 IpcCommands::Info { monitor } => IpcCommand::Info { monitor },
                 IpcCommands::Seek { timestamp, monitor } => {
+                    // "1:30" and "90" and "1.5" all end up as milliseconds.
                     let timestamp_ms = wallr_common::cli::parse_timestamp_ms(&timestamp)
                         .map_err(|e| anyhow::anyhow!(e))?;
                     IpcCommand::Seek {
@@ -502,6 +645,8 @@ async fn async_main(cli: WallrCli) -> Result<()> {
                     effect_args,
                 } => {
                     let (effect, duration_ms) = pick_effect(&effect_args)?;
+                    // only send an effect if the user actually asked for one;
+                    // none lets the daemon pick its own default.
                     let opt_effect = if effect_args.effect.is_some()
                         || effect_args.from.is_some()
                         || effect_args.to.is_some()
@@ -552,6 +697,8 @@ mod tests {
 
     #[test]
     fn detects_stdin_formats_from_magic() {
+        // unknown bytes default to png on purpose - the decoder gives a real
+        // error later if that guess is wrong.
         assert_eq!(detect_image_extension(b"GIF89a...."), "gif");
         assert_eq!(detect_image_extension(b"\x89PNG\r\n\x1a\n...."), "png");
         assert_eq!(detect_image_extension(b"\xff\xd8\xff...."), "jpg");

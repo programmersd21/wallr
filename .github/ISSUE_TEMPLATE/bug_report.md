@@ -7,22 +7,22 @@ assignees: ''
 
 ---
 
-**Compositor**: (e.g., Hyprland, Sway, niri)
+**compositor**: (e.g., hyprland, sway, niri)
 
-**Wallr Version**: (e.g., 0.3.3)
+**wallr version**: (e.g., 0.3.3)
 
-**Config**: (Paste relevant `config.yaml` snippets)
+**config**: (paste relevant `config.yaml` snippets)
 
-**Steps to Reproduce**:
+**steps to reproduce**:
 1. 
 2. 
 3. 
 
-**Expected Behavior**:
-A clear and concise description of what you expected to happen.
+**expected behavior**:
+a clear and concise description of what you expected to happen.
 
-**Actual Behavior**:
-A clear and concise description of what actually happened.
+**actual behavior**:
+a clear and concise description of what actually happened.
 
-**Logs**:
-Please run `wallr --verbose ...` and paste output here.
+**logs**:
+please run `wallr --verbose ...` and paste output here.

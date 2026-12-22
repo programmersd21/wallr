@@ -3,9 +3,13 @@ use wgpu::util::DeviceExt;
 
 use crate::video::{GpuSelection, VideoFrameData, YuvColorInfo, YuvMatrix, YuvRange};
 
+// safety caps for untrusted image data: 256 MiB for one gpu texture and
+// 512 MiB for a cpu-side static decode.
 const MAX_TEXTURE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_STATIC_DECODE_BYTES: u64 = 512 * 1024 * 1024;
 
+/// owns the wgpu device and every long-lived gpu resource. one renderer is
+/// shared by all outputs; per-output state lives in `PerOutputUniforms`.
 pub struct Renderer {
     pub instance: wgpu::Instance,
     pub adapter: wgpu::Adapter,
@@ -15,15 +19,15 @@ pub struct Renderer {
     pub bind_group_layout_uni: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
     shader: wgpu::ShaderModule,
-    /// Lazily created pipelines keyed by surface format. Key space is the
+    /// lazily created pipelines keyed by surface format. key space is the
     /// finite `wgpu::TextureFormat` enum; in practice 1-2 entries (one per
-    /// distinct surface format across outputs). Never created in the frame
+    /// distinct surface format across outputs). never created in the frame
     /// hot path more than once per format.
     pipeline:
         std::sync::Mutex<std::collections::HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>>,
     nv12_bind_group_layout: wgpu::BindGroupLayout,
     nv12_pipeline: wgpu::RenderPipeline,
-    /// Shared samplers. Previously a new sampler was created per texture
+    /// shared samplers. previously a new sampler was created per texture
     /// upload; samplers are immutable and cheap to share, so one per use
     /// lives as long as the renderer.
     static_sampler: wgpu::Sampler,
@@ -31,6 +35,8 @@ pub struct Renderer {
     video_output_sampler: wgpu::Sampler,
 }
 
+/// gpu-side resources for one playing video: the NV12 planes, the RGB output
+/// the effects shader samples, and the bind groups to go with them.
 pub struct VideoTexture {
     output: wgpu::Texture,
     output_view: wgpu::TextureView,
@@ -60,14 +66,18 @@ impl VideoTexture {
         self.height
     }
 
-    /// True when an incoming frame can reuse the allocated Y/UV/output
+    /// true when an incoming frame can reuse the allocated Y/UV/output
     /// textures, bind groups, and conversion buffer instead of recreating
-    /// GPU resources. Only a real resolution change requires recreation.
+    /// gpu resources. only a real resolution change requires recreation.
     pub fn matches_dimensions(&self, width: u32, height: u32) -> bool {
         self.width == width && self.height == height
     }
 }
 
+/// uniform for `nv12_to_rgb.wgsl`: range correction plus the matrix rows.
+/// `range` is [luma offset, luma scale, chroma offset, chroma scale]; the
+/// rgb rows are the standard BT.601/709/2020 coefficients, red from cr,
+/// green from both, blue from cb.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 struct YuvConversion {
@@ -79,6 +89,8 @@ struct YuvConversion {
 
 impl YuvConversion {
     fn new(color: YuvColorInfo) -> Self {
+        // limited range squeezes luma into 16..235 and chroma into 16..240,
+        // so the shader first rescales to 0..1. full range is a no-op.
         let range = match color.range {
             YuvRange::Limited => [16.0 / 255.0, 255.0 / 219.0, 128.0 / 255.0, 255.0 / 224.0],
             YuvRange::Full => [0.0, 1.0, 128.0 / 255.0, 1.0],
@@ -97,19 +109,24 @@ impl YuvConversion {
     }
 }
 
-/// Per-output uniform buffer and bind group. Each output gets its own so
-/// concurrent renders never race on shared GPU state.
+/// per-output uniform buffer and bind group. each output gets its own so
+/// concurrent renders never race on shared gpu state.
 pub struct PerOutputUniforms {
     pub buffer: wgpu::Buffer,
     pub bind_group: wgpu::BindGroup,
 }
 
+/// the full uniform block `effects.wgsl` sees. `#[repr(C)]` + Pod means field
+/// order and padding are the shader's memory layout - don't rearrange fields
+/// without updating the shader struct too.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Uniforms {
     pub time: f32,
     pub progress: f32,
     pub effect_type: u32,
+    // explicit padding: keeps the following vec2 fields 8-byte aligned the
+    // way wgsl expects.
     pub padding: u32,
     pub resolution: [f32; 2],
     pub image_resolution: [f32; 2],
@@ -122,9 +139,19 @@ pub struct Uniforms {
     pub direction: [f32; 2],
     pub easing: u32,
     pub scaling_mode: u32,
+    pub fx_brightness: f32,
+    pub fx_contrast: f32,
+    pub fx_saturation: f32,
+    pub fx_gamma: f32,
+    pub fx_blur: f32,
+    pub fx_grayscale: f32,
+    pub fx_sepia: f32,
+    pub fx_vignette: f32,
 }
 
 impl Uniforms {
+    /// base uniform for an effect; the daemon patches in resolution, scaling
+    /// mode and image effects afterwards.
     pub fn from_effect(effect: &crate::animation::EffectUniforms) -> Self {
         Self {
             time: effect.progress,
@@ -142,7 +169,30 @@ impl Uniforms {
             direction: effect.direction,
             easing: effect.easing,
             scaling_mode: 0,
+            fx_brightness: 0.0,
+            fx_contrast: 1.0,
+            fx_saturation: 1.0,
+            fx_gamma: 1.0,
+            fx_blur: 0.0,
+            fx_grayscale: 0.0,
+            fx_sepia: 0.0,
+            fx_vignette: 0.0,
         }
+    }
+
+    /// clamps first: the shader assumes in-range values and NaN would just
+    /// render black.
+    pub fn with_image_effects(mut self, fx: &wallr_common::config::ImageEffectsConfig) -> Self {
+        let fx = fx.clamped();
+        self.fx_brightness = fx.brightness;
+        self.fx_contrast = fx.contrast;
+        self.fx_saturation = fx.saturation;
+        self.fx_gamma = fx.gamma;
+        self.fx_blur = fx.blur;
+        self.fx_grayscale = fx.grayscale;
+        self.fx_sepia = fx.sepia;
+        self.fx_vignette = fx.vignette;
+        self
     }
 }
 
@@ -153,6 +203,7 @@ impl Default for Uniforms {
             progress: 0.0,
             effect_type: 0,
             padding: 0,
+            // placeholders - a real frame overwrites all three resolutions.
             resolution: [1920.0, 1080.0],
             image_resolution: [1920.0, 1080.0],
             old_image_resolution: [1920.0, 1080.0],
@@ -162,20 +213,29 @@ impl Default for Uniforms {
             param_d: 0.0,
             origin: [0.5, 0.5],
             direction: [0.0, 0.0],
+            // 3 = ease-in-out, the shader's default index.
             easing: 3,
             scaling_mode: 0,
+            fx_brightness: 0.0,
+            fx_contrast: 1.0,
+            fx_saturation: 1.0,
+            fx_gamma: 1.0,
+            fx_blur: 0.0,
+            fx_grayscale: 0.0,
+            fx_sepia: 0.0,
+            fx_vignette: 0.0,
         }
     }
 }
 
 impl Renderer {
     pub async fn new(preference: &GpuSelection) -> anyhow::Result<Self> {
-        // A Wayland wallpaper daemon on Linux only needs the native Linux GPU
-        // backends. `Backends::all()` also probes browser/mobile/Apple
-        // backends that cannot produce a Wayland surface here, increasing
+        // a wayland wallpaper daemon on linux only needs the native linux gpu
+        // backends. `Backends::all()` also probes browser/mobile/apple
+        // backends that cannot produce a wayland surface here, increasing
         // startup work and sometimes loading unnecessary driver state.
         let (instance, adapter) = 'select: {
-            // Try Vulkan first without initializing the GL backend: probing
+            // try vulkan first without initializing the GL backend: probing
             // GL loads its whole driver stack (~15 ms measured) for a
             // fallback most systems never need.
             #[cfg(target_os = "linux")]
@@ -189,7 +249,7 @@ impl Renderer {
                 }
                 tracing::info!("No Vulkan adapter found, falling back to GL");
             }
-            // Keep Vulkan as the primary path and OpenGL as a compatibility
+            // keep vulkan as the primary path and opengl as a compatibility
             // fallback (plus everything elsewhere).
             #[cfg(target_os = "linux")]
             let backends = wgpu::Backends::VULKAN | wgpu::Backends::GL;
@@ -206,6 +266,9 @@ impl Renderer {
         };
 
         let adapter_limits = adapter.limits();
+        // raise just the texture size limit to what the adapter can do, so a
+        // big wallpaper isn't rejected by wgpu's conservative defaults. every
+        // other limit stays at the default.
         let required_limits = wgpu::Limits {
             max_texture_dimension_2d: adapter_limits.max_texture_dimension_2d,
             ..wgpu::Limits::default()
@@ -217,7 +280,7 @@ impl Renderer {
                 required_features: wgpu::Features::empty(),
                 required_limits,
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
-                // Wallr is a persistent background process, not a game:
+                // wallr is a persistent background process, not a game:
                 // prefer smaller allocations and lower residency over
                 // speculative throughput. Frame pacing remains governed
                 // by FIFO presentation and the compositor.
@@ -235,6 +298,8 @@ impl Renderer {
 
         let bind_group_layout_tex =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                // binding 0 = texture, 1 = sampler. the same layout is reused
+                // for both the old and the new wallpaper texture.
                 entries: &[
                     wgpu::BindGroupLayoutEntry {
                         binding: 0,
@@ -258,6 +323,7 @@ impl Renderer {
 
         let bind_group_layout_uni =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                // one uniform buffer (the per-output state) at binding 0.
                 entries: &[wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::FRAGMENT,
@@ -274,6 +340,8 @@ impl Renderer {
         let nv12_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("NV12 Conversion Bind Group Layout"),
+                // luma, chroma, plane sampler, conversion uniform - matches
+                // the bindings in nv12_to_rgb.wgsl.
                 entries: &[
                     wgpu::BindGroupLayoutEntry {
                         binding: 0,
@@ -316,6 +384,8 @@ impl Renderer {
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Render Pipeline Layout"),
+            // groups: 0 = old wallpaper, 1 = new wallpaper, 2 = uniforms.
+            // the numbers must match the @group annotations in effects.wgsl.
             bind_group_layouts: &[
                 Some(&bind_group_layout_tex),
                 Some(&bind_group_layout_tex),
@@ -341,12 +411,16 @@ impl Renderer {
             vertex: wgpu::VertexState {
                 module: &nv12_shader,
                 entry_point: Some("vs_main"),
+                // fullscreen triangle from vertex_index - no vertex buffer.
                 buffers: &[],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &nv12_shader,
                 entry_point: Some("fs_main"),
+                // the output texture is created as Rgba8UnormSrgb, so the
+                // conversion writes straight into what the effects pass
+                // samples.
                 targets: &[Some(wgpu::ColorTargetState {
                     format: wgpu::TextureFormat::Rgba8UnormSrgb,
                     blend: Some(wgpu::BlendState::REPLACE),
@@ -362,6 +436,7 @@ impl Renderer {
         });
 
         let static_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            // linear everywhere: wallpaper scaling wants smooth filtering.
             label: Some("wallr static sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
@@ -410,6 +485,8 @@ impl Renderer {
         })
     }
 
+    /// bounds a decoded image before it ever becomes a texture: non-zero
+    /// size, and small enough to not be a decompression bomb.
     pub fn validate_static_decode(
         width: u32,
         height: u32,
@@ -428,8 +505,8 @@ impl Renderer {
         Ok(())
     }
 
-    /// Create a per-output uniform buffer and bind group so each output
-    /// renders with its own GPU state, eliminating cross-output races.
+    /// create a per-output uniform buffer and bind group so each output
+    /// renders with its own gpu state, eliminating cross-output races.
     pub fn create_per_output_uniforms(&self) -> PerOutputUniforms {
         let uniforms = Uniforms::default();
         let buffer = self
@@ -451,8 +528,8 @@ impl Renderer {
     }
 
     fn get_pipeline(&self, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
-        // Fast path: reuse an already-created pipeline for this format.
-        // Only the first frame per format pays for pipeline creation, and
+        // fast path: reuse an already-created pipeline for this format.
+        // only the first frame per format pays for pipeline creation, and
         // creation never happens more than once per distinct format.
         if let Ok(cache) = self.pipeline.lock().as_deref()
             && let Some(pipeline) = cache.get(&format)
@@ -500,7 +577,7 @@ impl Renderer {
                 cache: None,
             });
 
-        // Insert under lock; a concurrent first-frame for the same format
+        // insert under lock; a concurrent first-frame for the same format
         // may have inserted first, in which case keep the existing entry.
         if let Ok(mut cache) = self.pipeline.lock() {
             cache.entry(format).or_insert_with(|| pipeline.clone());
@@ -511,6 +588,8 @@ impl Renderer {
         pipeline
     }
 
+    /// an RGBA sRGB texture plus its bind group (with the linear sampler
+    /// attached), checked against the device limits before allocating.
     pub fn create_texture(
         &self,
         width: u32,
@@ -555,6 +634,8 @@ impl Renderer {
     }
 
     pub fn update_texture(&self, texture: &wgpu::Texture, rgba: &[u8], width: u32, height: u32) {
+        // rows are tightly packed (4 bytes per pixel, no padding) - callers
+        // must hand us exactly width*height*4 bytes.
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture,
@@ -576,6 +657,9 @@ impl Renderer {
         );
     }
 
+    /// allocates the NV12 planes and RGB output for a video at this size.
+    /// reuse a `VideoTexture` via `matches_dimensions` rather than calling
+    /// this per frame.
     pub fn create_video_texture(&self, width: u32, height: u32) -> anyhow::Result<VideoTexture> {
         self.validate_video_texture(width, height)?;
         let plane_texture = |label, size, format| {
@@ -628,6 +712,8 @@ impl Renderer {
             matrix: YuvMatrix::Bt709,
             range: YuvRange::Limited,
         });
+        // placeholder values - every real frame overwrites this buffer in
+        // update_video_texture.
         let conversion_buffer = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -691,7 +777,7 @@ impl Renderer {
     pub fn validate_video_texture(&self, width: u32, height: u32) -> anyhow::Result<()> {
         validate_texture_dimensions(width, height, self.device.limits().max_texture_dimension_2d)?;
         // RGBA output plus NV12 luma/chroma planes use about 5.5 bytes per
-        // pixel. Round up so all allocations stay within a conservative cap.
+        // pixel. round up so all allocations stay within a conservative cap.
         validate_texture_memory(width, height, 6)
     }
 
@@ -702,6 +788,7 @@ impl Renderer {
     ) -> anyhow::Result<()> {
         match frame {
             VideoFrameData::Rgba(rgba) => {
+                // already-converted frames (mostly tests) just overwrite the output.
                 anyhow::ensure!(
                     rgba.len() == texture.width as usize * texture.height as usize * 4,
                     "invalid RGBA video frame size"
@@ -713,6 +800,8 @@ impl Renderer {
                 uv_plane,
                 color,
             } => {
+                // the real path: upload the two planes, run the conversion
+                // shader, and let the effects pass sample the RGB output.
                 let chroma_width = texture.width.div_ceil(2);
                 let chroma_height = texture.height.div_ceil(2);
                 anyhow::ensure!(
@@ -763,6 +852,8 @@ impl Renderer {
                             label: Some("NV12 Conversion Encoder"),
                         });
                 {
+                    // a single fullscreen-triangle draw converts the planes
+                    // into `output`.
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("NV12 Conversion Pass"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -796,9 +887,9 @@ impl Renderer {
         output_height: u32,
         scaling_mode: u32,
     ) -> anyhow::Result<(wgpu::Texture, wgpu::BindGroup, u32, u32)> {
-        // Share the output-aware sizing policy and the SIMD resize path with
+        // share the output-aware sizing policy and the SIMD resize path with
         // the wl_shm fast path so large static uploads pay one efficient
-        // downscale instead of uploading a huge texture for the GPU to scale.
+        // downscale instead of uploading a huge texture for the gpu to scale.
         let (rgba, width, height) =
             self.prepare_image_rgba(image, output_width, output_height, scaling_mode)?;
         let (texture, bind_group) = self.create_texture(width, height)?;
@@ -806,9 +897,9 @@ impl Renderer {
         Ok((texture, bind_group, width, height))
     }
 
-    /// Prepare pixels for a compositor-owned shared-memory buffer. This is
+    /// prepare pixels for a compositor-owned shared-memory buffer. this is
     /// the static-image counterpart to `load_texture`: it applies the same
-    /// output-aware sizing policy without allocating a GPU texture.
+    /// output-aware sizing policy without allocating a gpu texture.
     pub fn prepare_image_rgba(
         &self,
         image: &image::DynamicImage,
@@ -826,9 +917,9 @@ impl Renderer {
     }
 }
 
-/// Prepare compositor-owned static pixels without requiring a live GPU
-/// renderer. Keeping this operation independent is the first boundary for
-/// lazy GPU initialization: `wl_shm` outputs can decode and size static
+/// prepare compositor-owned static pixels without requiring a live gpu
+/// renderer. keeping this operation independent is the first boundary for
+/// lazy gpu initialization: `wl_shm` outputs can decode and size static
 /// wallpapers before any wgpu device is created.
 pub fn prepare_image_rgba(
     image: &image::DynamicImage,
@@ -848,9 +939,9 @@ pub fn prepare_image_rgba(
     let rgba = if (width, height) == image.dimensions() {
         image.to_rgba8()
     } else {
-        // Use the SIMD-capable resizer for the expensive downscale path. It
+        // use the SIMD-capable resizer for the expensive downscale path. it
         // preserves the existing Lanczos3 quality while avoiding the slower
-        // scalar imageops implementation for 4K-to-output conversions.
+        // scalar imageops implementation for 4k-to-output conversions.
         let source = image.to_rgba8();
         let source_view = fast_image_resize::images::ImageRef::new(
             source.width(),
@@ -873,10 +964,13 @@ pub fn prepare_image_rgba(
 
 impl Renderer {
     pub fn update_uniforms(&self, buffer: &wgpu::Buffer, uniforms: Uniforms) {
+        // small write per frame; no staging buffer needed at this size.
         self.queue
             .write_buffer(buffer, 0, bytemuck::cast_slice(&[uniforms]));
     }
 
+    /// draws one transition frame: the old and new wallpaper blended by the
+    /// effect (plus image effects) straight to the surface.
     pub fn render_frame(
         &self,
         request: FrameRequest,
@@ -895,8 +989,9 @@ impl Renderer {
             old_img_width,
             old_img_height,
             scaling_mode,
+            image_effects,
         } = request;
-        let mut uniforms = Uniforms::from_effect(effect);
+        let mut uniforms = Uniforms::from_effect(effect).with_image_effects(image_effects);
         uniforms.resolution = [width as f32, height as f32];
         uniforms.image_resolution = [img_width as f32, img_height as f32];
         uniforms.old_image_resolution = [old_img_width as f32, old_img_height as f32];
@@ -905,15 +1000,18 @@ impl Renderer {
 
         let pipeline = self.get_pipeline(format);
         // `get_current_texture` blocks until the compositor presents (Fifo),
-        // which paces rendering to the refresh rate. A stalled compositor
+        // which paces rendering to the refresh rate. a stalled compositor
         // parks this call, which is safe because transition loops always run
-        // on detached tasks that never block the daemon's IPC loop.
+        // on detached tasks that never block the daemon's ipc loop.
         let output = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(texture) => texture,
+            // suboptimal just means e.g. a resized surface; it still draws.
             wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
             wgpu::CurrentSurfaceTexture::Timeout => return Ok(FrameStatus::TimedOut),
             wgpu::CurrentSurfaceTexture::Outdated => return Ok(FrameStatus::Outdated),
             wgpu::CurrentSurfaceTexture::Lost => return Ok(FrameStatus::Lost),
+            // occluded: nothing to draw into. report a timeout so the caller
+            // retries later instead of treating it as an error.
             wgpu::CurrentSurfaceTexture::Occluded => return Ok(FrameStatus::TimedOut),
             wgpu::CurrentSurfaceTexture::Validation => {
                 return Err(anyhow::anyhow!(
@@ -953,7 +1051,7 @@ impl Renderer {
             render_pass.set_bind_group(0, bg_bind, &[]);
             render_pass.set_bind_group(1, new_bind, &[]);
             render_pass.set_bind_group(2, &per_output.bind_group, &[]);
-            // The vertex shader generates a fullscreen triangle from vertex_index 0..3
+            // the vertex shader generates a fullscreen triangle from vertex_index 0..3
             render_pass.draw(0..3, 0..1);
         }
 
@@ -964,7 +1062,7 @@ impl Renderer {
     }
 }
 
-/// Whether a frame was presented or the surface needs recovery.
+/// whether a frame was presented or the surface needs recovery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameStatus {
     Presented,
@@ -1002,6 +1100,8 @@ fn validate_image_memory(
     limit: u64,
     label: &str,
 ) -> anyhow::Result<()> {
+    // checked math on purpose: width*height*bpp can overflow u64 for hostile
+    // dimensions, and an overflowed value would pass the limit check.
     let bytes = u64::from(width)
         .checked_mul(u64::from(height))
         .and_then(|pixels| pixels.checked_mul(bytes_per_pixel))
@@ -1015,6 +1115,9 @@ fn validate_image_memory(
     Ok(())
 }
 
+/// how big the uploaded texture should be: never larger than the source
+/// (no upscaling) and never larger than the gpu can sample. `scaling_mode`
+/// uses the same numbering as `FrameRequest`.
 fn prepared_image_dimensions(
     image_width: u32,
     image_height: u32,
@@ -1023,6 +1126,7 @@ fn prepared_image_dimensions(
     scaling_mode: u32,
     texture_limit: u32,
 ) -> (u32, u32) {
+    // degenerate image: nothing to reason about, let the caller fail on it.
     if image_width == 0 || image_height == 0 {
         return (image_width, image_height);
     }
@@ -1031,21 +1135,22 @@ fn prepared_image_dimensions(
         .min(texture_limit as f64 / image_height as f64)
         .min(1.0);
     let output_scale = match scaling_mode {
-        // Fill retains enough pixels to cover the output; fit retains enough
-        // to fit inside it. The shader still owns the final crop/letterbox.
+        // fill retains enough pixels to cover the output; fit retains enough
+        // to fit inside it. the shader still owns the final crop/letterbox.
         0 if output_width > 0 && output_height > 0 => (output_width as f64 / image_width as f64)
             .max(output_height as f64 / image_height as f64)
             .min(1.0),
         1 if output_width > 0 && output_height > 0 => (output_width as f64 / image_width as f64)
             .min(output_height as f64 / image_height as f64)
             .min(1.0),
+        // stretch only needs to be as big as the output (it's scaled to it anyway).
         2 if output_width > 0 && output_height > 0 => {
             return (
                 image_width.min(output_width).min(texture_limit).max(1),
                 image_height.min(output_height).min(texture_limit).max(1),
             );
         }
-        // Center and tile have pixel-sensitive semantics. Reject an impossible
+        // center and tile have pixel-sensitive semantics. reject an impossible
         // native texture later rather than silently changing its apparent size.
         _ => return (image_width, image_height),
     };
@@ -1073,19 +1178,16 @@ pub struct FrameRequest<'a> {
     pub img_height: u32,
     pub old_img_width: u32,
     pub old_img_height: u32,
-    /// Scaling mode: 0=Fill, 1=Fit, 2=Stretch, 3=Center, 4=Tile.
+    /// scaling mode: 0=Fill, 1=Fit, 2=Stretch, 3=Center, 4=Tile.
     pub scaling_mode: u32,
+    /// already-validated image effects, applied in the same fragment pass.
+    pub image_effects: &'a wallr_common::config::ImageEffectsConfig,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Renders a real fade transition offscreen (no compositor needed) and
-    /// checks the blended pixels. Skips gracefully where no GPU exists.
-    /// This exercises the full path the unit tests cannot: pipeline lookup,
-    /// bind groups, uniform upload, and the WGSL blend for the renumbered
-    /// effect arms.
     #[test]
     fn validate_static_decode_rejects_invalid_dimensions_and_huge_images() {
         assert!(Renderer::validate_static_decode(0, 10, 10).is_err());
@@ -1094,6 +1196,11 @@ mod tests {
         assert!(Renderer::validate_static_decode(10, 10, u64::MAX).is_err());
     }
 
+    /// renders a real fade transition offscreen (no compositor needed) and
+    /// checks the blended pixels. skips gracefully where no gpu exists.
+    /// this exercises the full path the unit tests cannot: pipeline lookup,
+    /// bind groups, uniform upload, and the WGSL blend for the renumbered
+    /// effect arms.
     #[test]
     fn transition_renders_mid_fade_blend_offscreen() {
         let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -1111,6 +1218,8 @@ mod tests {
             }
         };
         const SIZE: u32 = 64;
+        // solid red "old" and solid blue "new" wallpapers: any blend is easy
+        // to reason about from the channel values alone.
         let red = [255u8, 0, 0, 255].repeat((SIZE * SIZE) as usize);
         let blue = [0u8, 0, 255, 255].repeat((SIZE * SIZE) as usize);
         let (tex_old, bind_old) = renderer.create_texture(SIZE, SIZE).expect("old texture");
@@ -1119,9 +1228,12 @@ mod tests {
         renderer.update_texture(&tex_new, &blue, SIZE, SIZE);
 
         let per_output = renderer.create_per_output_uniforms();
-        let render_at = |effect: &crate::animation::Effect, progress: f32| -> Vec<u8> {
+        let render_at = |effect: &crate::animation::Effect,
+                         progress: f32,
+                         image_effects: &wallr_common::config::ImageEffectsConfig|
+         -> Vec<u8> {
             let effect = crate::animation::compute_effect_uniforms(effect, progress);
-            let mut uniforms = Uniforms::from_effect(&effect);
+            let mut uniforms = Uniforms::from_effect(&effect).with_image_effects(image_effects);
             uniforms.resolution = [SIZE as f32, SIZE as f32];
             uniforms.image_resolution = [SIZE as f32, SIZE as f32];
             uniforms.old_image_resolution = [SIZE as f32, SIZE as f32];
@@ -1217,18 +1329,19 @@ mod tests {
         };
 
         let fade = crate::animation::Effect::Fade(crate::animation::FadeParams::default());
-        // Fade endpoints are exact (no blending artifacts at start/end).
-        let start = render_at(&fade, 0.0);
+        // fade endpoints are exact (no blending artifacts at start/end).
+        let neutral = wallr_common::config::ImageEffectsConfig::default();
+        let start = render_at(&fade, 0.0, &neutral);
         let start = pixel_at(&start, SIZE / 2, SIZE / 2);
         assert!(start[0] > 240 && start[2] < 15, "start pixel: {start:?}");
-        let end = render_at(&fade, 1.0);
+        let end = render_at(&fade, 1.0, &neutral);
         let end = pixel_at(&end, SIZE / 2, SIZE / 2);
         assert!(end[2] > 240 && end[0] < 15, "end pixel: {end:?}");
-        // Mid-fade blends in linear light (sRGB textures decode on sample
-        // and re-encode on store). The default Bezier easing runs ahead at
+        // mid-fade blends in linear light (sRGB textures decode on sample
+        // and re-encode on store). the default bezier easing runs ahead at
         // midpoint (awww's fast-start character), so blue leads red here
         // while their sum still matches a uniform mix.
-        let mid = render_at(&fade, 0.5);
+        let mid = render_at(&fade, 0.5, &neutral);
         let mid = pixel_at(&mid, SIZE / 2, SIZE / 2);
         assert!(
             (160..=215).contains(&mid[0])
@@ -1238,11 +1351,23 @@ mod tests {
             "mid pixel: {mid:?}"
         );
 
-        // A mid-wipe is sharp: well outside the feathered edge the pixels
+        let grayscale = wallr_common::config::ImageEffectsConfig {
+            grayscale: 1.0,
+            ..neutral
+        };
+        let gray = render_at(&fade, 1.0, &grayscale);
+        let gray = pixel_at(&gray, SIZE / 2, SIZE / 2);
+        assert!(
+            (i16::from(gray[0]) - i16::from(gray[1])).abs() <= 1
+                && (i16::from(gray[1]) - i16::from(gray[2])).abs() <= 1,
+            "grayscale effect should equalize channels: {gray:?}"
+        );
+
+        // a mid-wipe is sharp: well outside the feathered edge the pixels
         // are exactly old or new, with only a narrow blend band between.
-        // (Default wipe enters from the LEFT, so the left edge is new/blue.)
+        // (default wipe enters from the left, so the left edge is new/blue.)
         let wipe = crate::animation::Effect::Wipe(crate::animation::WipeParams::default());
-        let frame = render_at(&wipe, 0.5);
+        let frame = render_at(&wipe, 0.5, &neutral);
         let left = pixel_at(&frame, 4, SIZE / 2);
         assert!(
             left[2] > 240 && left[0] < 15,
@@ -1254,7 +1379,7 @@ mod tests {
             "wipe unrevealed pixel: {right:?}"
         );
 
-        // Every cardinal enters from its named edge and must be fully shown
+        // every cardinal enters from its named edge and must be fully shown
         // at p=1.0 (regression: a reversed threshold left the image mostly
         // old, then snapped).
         let at = |direction: crate::animation::WipeDirection, progress, x, y| {
@@ -1262,7 +1387,7 @@ mod tests {
                 direction,
                 ..crate::animation::WipeParams::default()
             });
-            let f = render_at(&e, progress);
+            let f = render_at(&e, progress, &neutral);
             pixel_at(&f, x, y)
         };
         let top = at(crate::animation::WipeDirection::Up, 1.0, SIZE / 2, 2);
@@ -1293,9 +1418,9 @@ mod tests {
             "down wipe keeps top old: {far_top:?}"
         );
 
-        // Sweep must be monotonic: a boundary column switches old->new once,
-        // never back. This directly catches the old "new, old, new" symptom.
-        // For a left-entering wipe, a column sweeps in left-to-right, so a
+        // sweep must be monotonic: a boundary column switches old->new once,
+        // never back. this directly catches the old "new, old, new" symptom.
+        // for a left-entering wipe, a column sweeps in left-to-right, so a
         // fixed middle column must be old early and new from halfway on.
         let mid_col = SIZE / 2;
         let sweep = [
@@ -1344,7 +1469,7 @@ mod tests {
             "late new: {:?}",
             sweep[3]
         );
-        // Entry edges for the remaining cardinals.
+        // entry edges for the remaining cardinals.
         let right_entry = at(
             crate::animation::WipeDirection::Right,
             0.5,
@@ -1361,10 +1486,10 @@ mod tests {
             "up wipe reveals top first: {up_entry:?}"
         );
 
-        // A mid-grow is sharp too: the center is exactly new while the
-        // far corner is still exactly old.
+        // a mid-grow is sharp too: the center is exactly new while the
+        // far corner is still old.
         let grow = crate::animation::Effect::Grow(crate::animation::GrowParams::default());
-        let frame = render_at(&grow, 0.5);
+        let frame = render_at(&grow, 0.5, &neutral);
         let center = pixel_at(&frame, SIZE / 2, SIZE / 2);
         assert!(
             center[2] > 240 && center[0] < 15,
@@ -1411,6 +1536,8 @@ mod tests {
 
     #[test]
     fn fill_reduces_large_images_to_cover_the_output() {
+        // 16:9-ish source on a 16:9 output: width shrinks a little, height
+        // exactly fits - cover ratio.
         assert_eq!(
             prepared_image_dimensions(11_322, 6_192, 3_840, 2_160, 0, 32_768),
             (3_950, 2_160)
@@ -1419,6 +1546,7 @@ mod tests {
 
     #[test]
     fn fit_preserves_aspect_ratio_without_upscaling() {
+        // bigger than the output gets scaled down; smaller stays untouched.
         assert_eq!(
             prepared_image_dimensions(11_322, 6_192, 3_840, 2_160, 1, 32_768),
             (3_840, 2_100)
@@ -1443,6 +1571,7 @@ mod tests {
 
     #[test]
     fn stretch_does_not_upscale_small_images() {
+        // stretch may squash, but never blows a 1x1 up to the output size.
         assert_eq!(
             prepared_image_dimensions(1, 1, 3_840, 2_160, 2, 32_768),
             (1, 1)

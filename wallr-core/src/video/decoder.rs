@@ -1,3 +1,7 @@
+//! the decode half of video playback: opens a file with ffmpeg, negotiates a
+//! hardware decoder (vaapi/nvdec/videotoolbox) with software fallback, and
+//! feeds a bounded queue of prepared frames to the render thread.
+
 use crate::video::error::{VideoError, VideoResult};
 use crate::video::scheduler::ScheduledFrame;
 use crossbeam_channel::{Receiver, Sender};
@@ -10,19 +14,28 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+// sanity limits for untrusted containers: 16k on a side and 128 MiB for one
+// decoded frame. everything past that is a decompression bomb, not a wallpaper.
 const MAX_VIDEO_DIMENSION: u32 = 16_384;
 const MAX_DECODED_FRAME_BYTES: u64 = 128 * 1024 * 1024;
 
+/// which decoder backend to try. the variants line up with the ffmpeg
+/// hwdevice types of the same name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HwAccel {
-    /// Try all hardware backends in priority order, then software
+    /// try all hardware backends in priority order, then software
     Auto,
+    /// linux, via the drm render nodes
     Vaapi,
+    /// nvidia, via cuda
     Nvdec,
+    /// macos
     VideoToolbox,
     Software,
 }
 
+/// what the decoder is doing right now, stored as a `u8` in an atomic (see
+/// `code`/`from_code`). the names are for diagnostics output only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecoderState {
     Initializing,
@@ -34,6 +47,8 @@ pub enum DecoderState {
 }
 
 impl DecoderState {
+    // the state crosses thread boundaries as a u8, so these two are a wire
+    // format: change one and you must change the other.
     const fn code(self) -> u8 {
         match self {
             Self::Initializing => 0,
@@ -68,13 +83,13 @@ impl DecoderState {
     }
 }
 
-/// Minimum frames a decode probe must produce before it counts as usable.
+/// minimum frames a decode probe must produce before it counts as usable.
 pub const PROBE_MIN_FRAMES: u64 = 30;
 
-/// Whether a decode probe run should be reported as successful.
+/// whether a decode probe run should be reported as successful.
 ///
-/// A run passes only when it produced more than [`PROBE_MIN_FRAMES`] frames
-/// *and* the decoder never reported failure. Checking the frame count alone
+/// a run passes only when it produced more than [`PROBE_MIN_FRAMES`] frames
+/// *and* the decoder never reported failure. checking the frame count alone
 /// would let a decoder that failed after decoding part of the stream pass.
 pub const fn probe_succeeded(frames: u64, state: DecoderState) -> bool {
     frames > PROBE_MIN_FRAMES && !matches!(state, DecoderState::Failed)
@@ -102,6 +117,8 @@ impl HwAccel {
     }
 
     pub fn from_config(value: &str) -> HwAccel {
+        // unknown values quietly mean auto - a typo in config.yaml shouldn't
+        // stop the wallpaper.
         match value.trim().to_ascii_lowercase().as_str() {
             "vaapi" => HwAccel::Vaapi,
             "nvdec" | "nvidia" | "cuda" => HwAccel::Nvdec,
@@ -110,11 +127,11 @@ impl HwAccel {
         }
     }
 
-    /// Hardware backends in priority order for auto-detection, matched to
-    /// the GPU actually present. Probing NVDEC on an AMD or iGPU machine
-    /// makes FFmpeg attempt to load `libcuda.so.1` first, fail, and print a
-    /// scary CUDA warning before ever reaching VAAPI; only NVIDIA hardware
-    /// should ever touch the NVDEC path.
+    /// hardware backends in priority order for auto-detection, matched to
+    /// the gpu actually present. probing nvdec on an amd or igpu machine
+    /// makes ffmpeg attempt to load `libcuda.so.1` first, fail, and print a
+    /// scary cuda warning before ever reaching vaapi; only nvidia hardware
+    /// should ever touch the nvdec path.
     #[cfg(target_os = "linux")]
     fn auto_hardware_order() -> Vec<HwAccel> {
         let mut order = Vec::new();
@@ -128,6 +145,8 @@ impl HwAccel {
     }
 }
 
+/// everything we got out of the container header before decoding a single
+/// frame. `total_frames` is an estimate (duration * fps), not a real count.
 #[derive(Debug, Clone)]
 pub struct VideoMetadata {
     pub width: u32,
@@ -139,6 +158,8 @@ pub struct VideoMetadata {
     pub total_frames: u64,
 }
 
+/// a decoded frame: either already-converted RGBA, or raw NV12 planes plus
+/// the color tags the gpu conversion shader needs.
 #[derive(Debug)]
 pub enum VideoFrameData {
     Rgba(Vec<u8>),
@@ -164,6 +185,8 @@ impl VideoFrameData {
     }
 }
 
+/// color matrix + range as tagged in the bitstream. get these wrong and the
+/// wallpaper looks washed out (or very contrasty) instead of broken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct YuvColorInfo {
     pub matrix: YuvMatrix,
@@ -183,6 +206,7 @@ pub enum YuvRange {
     Full,
 }
 
+/// one decoded frame plus its timing, ready to hand to the scheduler.
 #[derive(Debug)]
 pub struct VideoFrame {
     pub data: VideoFrameData,
@@ -193,13 +217,14 @@ pub struct VideoFrame {
 }
 
 impl VideoFrame {
-    /// Move-only conversion into the scheduler representation. No frame
+    /// move-only conversion into the scheduler representation. no frame
     /// bytes are cloned: ownership of the decoded planes transfers.
     pub fn into_scheduled(self) -> ScheduledFrame {
         ScheduledFrame::new(self.data, self.width, self.height, self.pts, self.index)
     }
 }
 
+/// snapshot of decoder status for the `info` command.
 #[derive(Debug, Clone)]
 pub struct DecoderInfo {
     pub codec_name: String,
@@ -209,6 +234,9 @@ pub struct DecoderInfo {
     pub state: DecoderState,
 }
 
+// seeks run on the decode thread, so the caller sends a request down the
+// control channel and blocks on the ack. the epoch makes a stale ack (from a
+// superseded seek) detectable instead of silently accepted.
 type SeekAck = (u64, Option<VideoError>);
 type SeekRequest = (Duration, u64, std::sync::mpsc::Sender<SeekAck>);
 
@@ -216,6 +244,9 @@ enum DecoderControl {
     Seek(SeekRequest),
 }
 
+/// owns the decode thread and the shared state it talks through: atomics for
+/// flags, a mutexed queue for frame bytes. dropping it stops and joins the
+/// thread.
 pub struct VideoDecoder {
     metadata: VideoMetadata,
     frame_queue: Arc<Mutex<VecDeque<VideoFrame>>>,
@@ -231,7 +262,7 @@ pub struct VideoDecoder {
     decode_thread: Option<thread::JoinHandle<()>>,
 }
 
-/// Maximum total bytes retained by a decoder's frame queue. This bounds
+/// maximum total bytes retained by a decoder's frame queue. this bounds
 /// memory use even when only a few very large frames are queued.
 pub(crate) const MAX_VIDEO_FRAME_QUEUE_BYTES: usize = 256 * 1024 * 1024;
 
@@ -239,13 +270,16 @@ pub(crate) fn queued_video_frame_bytes(queue: &std::collections::VecDeque<VideoF
     queue
         .iter()
         .map(|frame| frame.data.len())
+        // saturating: a wrap-around would make a huge queue look small and
+        // slip past the byte budget.
         .fold(0usize, usize::saturating_add)
 }
 
-/// Push a frame while enforcing both frame-count and byte budgets.
+/// push a frame while enforcing both frame-count and byte budgets.
 ///
-/// Returns the number of older frames dropped to make room, or an error if
-/// the frame itself exceeds the byte budget.
+/// returns the number of older frames dropped to make room, or an error if
+/// the frame itself exceeds the byte budget. oldest goes first - the newest
+/// frame is the one worth showing.
 pub(crate) fn push_bounded_video_frame(
     queue: &mut std::collections::VecDeque<VideoFrame>,
     frame: VideoFrame,
@@ -270,6 +304,9 @@ pub(crate) fn push_bounded_video_frame(
     Ok(dropped)
 }
 
+// ffmpeg seeks in AV_TIME_BASE units, which is microseconds. converting
+// through u128 so a Duration::MAX request errors instead of wrapping to a
+// negative (i.e. backwards) seek.
 pub(crate) fn ffmpeg_seek_timestamp(timestamp: Duration) -> VideoResult<i64> {
     let micros = timestamp.as_micros();
     if micros > i64::MAX as u128 {
@@ -282,10 +319,14 @@ pub(crate) fn ffmpeg_seek_timestamp(timestamp: Duration) -> VideoResult<i64> {
 }
 
 impl VideoDecoder {
+    /// default for a wallpaper: 2 preloaded frames, looping on.
     pub fn new<P: AsRef<Path>>(path: P, hw_accel: HwAccel) -> VideoResult<Self> {
         Self::with_preload(path, hw_accel, 2, true)
     }
 
+    /// opens the file, extracts metadata and spawns the decode thread.
+    /// metadata is read on the calling thread first, so a broken file fails
+    /// here instead of halfway through playback.
     pub fn with_preload<P: AsRef<Path>>(
         path: P,
         hw_accel: HwAccel,
@@ -307,10 +348,10 @@ impl VideoDecoder {
             metadata.codec
         );
 
-        // Aggressively bounded decoded-frame queue: wallpaper playback never
-        // needs a backlog. At most `preload` frames are in flight, plus one
-        // pending frame in `VideoPlayback`. Stale frames are dropped by the
-        // scheduler rather than preserved. All transfers are moves.
+        // aggressively bounded decoded-frame queue: wallpaper playback never
+        // needs a backlog. at most `preload` frames are in flight, plus one
+        // pending frame in `VideoPlayback`. stale frames are dropped by the
+        // scheduler rather than preserved. all transfers are moves.
         let preload = preload_frames.clamp(1, 3);
         let frame_queue = Arc::new(Mutex::new(VecDeque::with_capacity(preload)));
         let dropped_frames = Arc::new(AtomicU64::new(0));
@@ -359,7 +400,7 @@ impl VideoDecoder {
                     }
                 };
                 tracing::info!("Decode thread exited (backend: {})", used.name());
-                // Update again on exit in case it wasn't set during init
+                // update again on exit in case it wasn't set during init
                 hw_in_use_clone.store(used.code(), Ordering::Relaxed);
             })
             .map_err(|e| VideoError::SoftwareDecoderInit(e.into()))?;
@@ -380,12 +421,16 @@ impl VideoDecoder {
         })
     }
 
+    /// caps the rate of frames leaving the decoder. none or 0 means uncapped;
+    /// the atomic stores 0 for both because it can't hold an Option.
     pub fn set_max_output_fps(&self, fps: Option<u32>) {
         self.max_output_fps
             .store(fps.filter(|fps| *fps > 0).unwrap_or(0), Ordering::Release);
     }
 
     fn extract_metadata(path: &Path) -> VideoResult<VideoMetadata> {
+        // opening + building a decoder here just to read the header is a bit
+        // wasteful, but it's what gives us codec name and frame rate.
         let ictx = ffmpeg::format::input(&path).map_err(|e| VideoError::FileOpen {
             path: path.to_path_buf(),
             source: std::io::Error::other(e.to_string()),
@@ -408,6 +453,8 @@ impl VideoDecoder {
             .unwrap_or_else(|| "unknown".to_string());
 
         let frame_rate = stream.avg_frame_rate();
+        // broken containers report 0/0 or garbage here - 30fps is the least
+        // surprising guess, and only affects pacing, not correctness.
         let fps = if frame_rate.numerator() > 0 && frame_rate.denominator() > 0 {
             let fps = frame_rate.numerator() as f64 / frame_rate.denominator() as f64;
             if fps.is_finite() && fps > 0.0 {
@@ -430,9 +477,9 @@ impl VideoDecoder {
             let seconds = if seconds.is_finite() && seconds > 0.0 {
                 seconds
             } else {
-                // A zero or unknown duration cannot drive timestamp-based
-                // scheduling. Use a long finite fallback instead of fabricating
-                // a 1 ms duration or rejecting every non-zero-PTS frame.
+                // a zero or unknown duration cannot drive timestamp-based
+                // scheduling. use a long finite fallback instead of fabricating
+                // a 1 ms duration or rejecting every non-zero-pts frame.
                 3600.0
             };
             duration_from_seconds(seconds)?
@@ -458,10 +505,10 @@ impl VideoDecoder {
     }
 
     fn init_hw_device(hw_accel: HwAccel) -> Option<(*mut ffmpeg::ffi::AVBufferRef, &'static str)> {
-        // VA-API render nodes are enumerated instead of hardcoding
-        // renderD128 so multi-GPU systems use the first working node and
-        // stay on the same physical GPU as the compositor where possible.
-        // NVDEC keeps its device index; VideoToolbox needs no device string.
+        // va-api render nodes are enumerated instead of hardcoding
+        // renderD128 so multi-gpu systems use the first working node and
+        // stay on the same physical gpu as the compositor where possible.
+        // nvdec keeps its device index; videotoolbox needs no device string.
         if hw_accel == HwAccel::Vaapi {
             return Self::init_vaapi_device();
         }
@@ -473,7 +520,7 @@ impl VideoDecoder {
 
         let type_name_c = CString::new(type_name).ok()?;
 
-        // SAFETY: C strings passed to FFmpeg; returned device ctx owned by codec context.
+        // SAFETY: c strings passed to ffmpeg; returned device ctx owned by codec context.
         unsafe {
             let hw_type = ffmpeg::ffi::av_hwdevice_find_type_by_name(type_name_c.as_ptr());
             if hw_type == ffmpeg::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_NONE {
@@ -500,12 +547,14 @@ impl VideoDecoder {
 
     fn init_vaapi_device() -> Option<(*mut ffmpeg::ffi::AVBufferRef, &'static str)> {
         let type_name_c = CString::new("vaapi").ok()?;
-        // SAFETY: read-only FFmpeg type lookup with a valid C string.
+        // SAFETY: read-only ffmpeg type lookup with a valid c string.
         let hw_type = unsafe { ffmpeg::ffi::av_hwdevice_find_type_by_name(type_name_c.as_ptr()) };
         if hw_type == ffmpeg::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_NONE {
             tracing::warn!("VAAPI hardware type unavailable");
             return None;
         }
+        // first render node that initializes wins - we can't easily tell which
+        // one belongs to the same gpu as the compositor, so trying is simplest.
         for candidate in vaapi_device_candidates() {
             // SAFETY: candidate is a valid NUL-terminated path; the returned
             // device ctx is owned by the codec context on success.
@@ -532,7 +581,7 @@ impl VideoDecoder {
         None
     }
 
-    /// Try to build a decoder with a hardware device context attached.
+    /// try to build a decoder with a hardware device context attached.
     fn try_hw_decoder(
         stream: &ffmpeg::format::stream::Stream,
         hw_accel: HwAccel,
@@ -544,10 +593,12 @@ impl VideoDecoder {
 
         let codec = hardware_decoder(stream.parameters().id(), hw_accel)?;
 
-        // SAFETY: device_ctx is a valid FFmpeg allocation; the codec context
+        // SAFETY: device_ctx is a valid ffmpeg allocation; the codec context
         // unrefs it when dropped.
         unsafe {
             (*context.as_mut_ptr()).hw_device_ctx = device_ctx;
+            // without this callback ffmpeg happily decodes to system memory
+            // even with a device attached.
             (*context.as_mut_ptr()).get_format = Some(select_hw_pixel_format);
         }
 
@@ -571,11 +622,11 @@ impl VideoDecoder {
         }
     }
 
-    /// Build a decoder with appropriate hardware acceleration fallback.
+    /// build a decoder with appropriate hardware acceleration fallback.
     ///
-    /// - Auto: Try all hardware backends in priority order, then software
-    /// - Explicit backend (Vaapi, Nvdec, VideoToolbox): Try that backend, then software
-    /// - Software: Use software decoder only (no hardware attempts)
+    /// - auto: try all hardware backends in priority order, then software
+    /// - explicit backend (vaapi, nvdec, videotoolbox): try that backend, then software
+    /// - software: use the software decoder only (no hardware attempts)
     fn build_decoder(
         stream: &ffmpeg::format::stream::Stream,
         hw_accel: HwAccel,
@@ -583,11 +634,11 @@ impl VideoDecoder {
         let mut hardware_attempted = false;
         match hw_accel {
             HwAccel::Auto => {
-                // Probe only what this machine can actually use, in
-                // vendor-matched priority: NVDEC for NVIDIA hardware, VAAPI
-                // for everything else with a render node. Never probe NVDEC
-                // on AMD/iGPU machines (that makes FFmpeg try to load
-                // libcuda.so.1, print a CUDA error, then fall through).
+                // probe only what this machine can actually use, in
+                // vendor-matched priority: nvdec for nvidia hardware, vaapi
+                // for everything else with a render node. never probe nvdec
+                // on amd/igpu machines (that makes ffmpeg try to load
+                // libcuda.so.1, print a cuda error, then fall through).
                 let mut tried = 0;
                 for backend in HwAccel::auto_hardware_order() {
                     tried += 1;
@@ -603,16 +654,16 @@ impl VideoDecoder {
                 }
             }
             HwAccel::Software => {
-                // Explicit software request: skip hardware entirely
+                // explicit software request: skip hardware entirely
                 tracing::info!("Software decoder explicitly requested");
             }
             specific => {
-                // Try the requested hardware backend first
+                // try the requested hardware backend first
                 hardware_attempted = true;
                 if let Some(result) = Self::try_hw_decoder(stream, specific) {
                     return Ok((result.0, result.1, DecoderState::HardwareNegotiating));
                 }
-                // Fall back to software
+                // fall back to software
                 tracing::info!(
                     "{} hardware decoder failed, falling back to software",
                     specific.name()
@@ -620,7 +671,7 @@ impl VideoDecoder {
             }
         }
 
-        // Software fallback. An unavailable software decoder (unsupported
+        // software fallback. an unavailable software decoder (unsupported
         // codec) is a normal error, not a reason to panic the decode thread.
         let decoder = ffmpeg::codec::context::Context::from_parameters(stream.parameters())
             .and_then(|ctx| ctx.decoder().video())
@@ -629,6 +680,10 @@ impl VideoDecoder {
         Ok((decoder, HwAccel::Software, state))
     }
 
+    /// runs on the decode thread until stop is set. shape: drain control
+    /// messages, handle seek/pause, demux packets, decode frames, push into
+    /// the bounded queue. control is checked between packets and while the
+    /// queue is full, so a blocked queue never blocks pause or seek.
     #[allow(clippy::too_many_arguments)]
     fn decode_loop(
         path: std::path::PathBuf,
@@ -657,6 +712,8 @@ impl VideoDecoder {
 
         let video_stream_index = stream.index();
         let time_base = stream.time_base();
+        // first pts of the stream, in seconds, used to normalize edit lists
+        // that start before zero. none when the container doesn't say.
         let stream_start = {
             let start = stream.start_time();
             if start != i64::MIN && time_base.numerator() > 0 && time_base.denominator() > 0 {
@@ -679,6 +736,8 @@ impl VideoDecoder {
         let mut scaler: Option<ffmpeg::software::scaling::Context> = None;
         let mut scaler_src: Option<ffmpeg::format::Pixel> = None;
 
+        // local decode-thread state. the atomics above are the only things
+        // shared with the outside world.
         let mut paused: bool;
         let mut pending_seek: Option<SeekRequest> = None;
         let mut frame_index = 0u64;
@@ -695,6 +754,8 @@ impl VideoDecoder {
                 break;
             }
 
+            // coalesce control messages before doing any work: only the last
+            // seek matters, earlier ones get a "superseded" ack below.
             while let Ok(control) = control_rx.try_recv() {
                 match control {
                     DecoderControl::Seek((ts, epoch, ack)) => {
@@ -718,14 +779,15 @@ impl VideoDecoder {
                     Ok(()) => {
                         last_good_position = ts;
                         last_output_pts = None;
+                        // frames queued before the seek are from the old position.
                         if let Ok(mut queue) = frame_queue.lock() {
                             queue.clear();
                         }
                         let _ = ack.send((epoch, None));
                     }
                     Err(err) => {
-                        // A failed demuxer seek may leave FFmpeg's internal
-                        // position undefined. Recover to the last decoded
+                        // a failed demuxer seek may leave ffmpeg's internal
+                        // position undefined. recover to the last decoded
                         // position; if that also fails the decoder is no
                         // longer trustworthy.
                         if Self::apply_seek(&mut ictx, &mut decoder, last_good_position).is_ok() {
@@ -744,6 +806,7 @@ impl VideoDecoder {
             }
 
             if paused {
+                // nap instead of spinning; pause is checked again next round.
                 thread::sleep(Duration::from_millis(10));
                 continue;
             }
@@ -770,16 +833,19 @@ impl VideoDecoder {
                     }
                 }
                 paused = pause_requested.load(Ordering::Acquire);
+                // break out of the packet loop so the seek/pause handling at
+                // the top of 'outer runs promptly.
                 if paused || pending_seek.is_some() {
                     break;
                 }
 
                 if stream.index() != video_stream_index {
+                    // audio and subtitle packets: demuxed, then ignored.
                     continue;
                 }
 
-                // A corrupt or transiently unreadable packet must not end
-                // wallpaper playback: skip it and keep decoding. Previously a
+                // a corrupt or transiently unreadable packet must not end
+                // wallpaper playback: skip it and keep decoding. previously a
                 // single `send_packet` error terminated the thread, silently
                 // freezing the video forever.
                 if let Err(e) = decoder.send_packet(&packet) {
@@ -792,8 +858,8 @@ impl VideoDecoder {
                         break 'outer;
                     }
 
-                    // A full queue is backpressure, not a decoder failure. Do
-                    // not block forever and do not terminate the decoder. The
+                    // a full queue is backpressure, not a decoder failure. do
+                    // not block forever and do not terminate the decoder. the
                     // consumer owns presentation timing, so replace the
                     // oldest queued frame when necessary and keep the newest
                     // frame available.
@@ -830,8 +896,8 @@ impl VideoDecoder {
                         if !paused && !queue_full {
                             break;
                         }
-                        // The queue is intentionally bounded. Avoid a 1 ms
-                        // busy-poll when the consumer/GPU is behind or when
+                        // the queue is intentionally bounded. avoid a 1 ms
+                        // busy-poll when the consumer/gpu is behind or when
                         // playback is paused; 2 ms still keeps seek/pause
                         // control responsive while cutting wakeups in half.
                         thread::sleep(Duration::from_millis(2));
@@ -857,14 +923,20 @@ impl VideoDecoder {
                         max_output_fps.load(Ordering::Acquire),
                         last_output_pts,
                     ) {
+                        // over the fps cap: count it as dropped and move on
+                        // before the expensive hw transfer / conversion.
                         frame_index = frame_index.wrapping_add(1);
                         dropped_frames.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
 
+                    // hw frames still live on the gpu - this tells us whether
+                    // we need the download-to-system-memory step below.
                     let is_hw_frame = unsafe { !(*decoded_frame.as_ptr()).hw_frames_ctx.is_null() };
 
                     let src_frame = if is_hw_frame {
+                        // pull the frame back to system memory. slow, but the
+                        // conversion and upload are ours to do.
                         let ret = unsafe {
                             ffmpeg::ffi::av_frame_unref(sw_frame.as_mut_ptr());
                             ffmpeg::ffi::av_hwframe_transfer_data(
@@ -884,7 +956,7 @@ impl VideoDecoder {
                         &sw_frame
                     } else {
                         hw_in_use.store(HwAccel::Software.code(), Ordering::Release);
-                        // Preserve initialization fallback and remember any software
+                        // preserve initialization fallback and remember any software
                         // frames even if hardware decoding resumes later.
                         decoder_state.store(
                             observe_software_frame(used_hw, &fallback_occurred).code(),
@@ -895,9 +967,9 @@ impl VideoDecoder {
 
                     let width = src_frame.width();
                     let height = src_frame.height();
-                    // Conversion failures (unexpected pixel format, hardware
+                    // conversion failures (unexpected pixel format, hardware
                     // readback hiccup) skip the frame instead of killing the
-                    // decode thread. Previous behavior froze playback forever
+                    // decode thread. previous behavior froze playback forever
                     // on the first hiccup.
                     let data = match convert_frame(
                         src_frame,
@@ -927,6 +999,8 @@ impl VideoDecoder {
                     frame_index = frame_index.wrapping_add(1);
 
                     if let Ok(mut queue) = frame_queue.lock() {
+                        // a lock failure just means the frame is lost - the
+                        // consumer is gone anyway, so it doesn't matter.
                         match push_bounded_video_frame(
                             &mut queue,
                             video_frame,
@@ -935,6 +1009,8 @@ impl VideoDecoder {
                         ) {
                             Ok(dropped) => {
                                 dropped_frames.fetch_add(dropped as u64, Ordering::Relaxed);
+                                // only move the recovery point forward for
+                                // frames that actually made it into the queue.
                                 last_good_position = pts_duration;
                             }
                             Err(_) => {
@@ -946,6 +1022,8 @@ impl VideoDecoder {
             }
 
             tracing::debug!("End of stream after {} frames, looping", frame_index);
+            // flush whatever the decoder still holds before deciding what
+            // "end of stream" means.
             while decoder.receive_frame(&mut decoded_frame).is_ok() {
                 if stop_flag.load(Ordering::Relaxed) {
                     break 'outer;
@@ -955,18 +1033,23 @@ impl VideoDecoder {
                 break;
             }
             if loop_video && !paused {
+                // rewind the demuxer and reset the decoder. pts_origin stays -
+                // looping continues the same timeline.
                 ictx.seek(0, ..)
                     .map_err(|e| VideoError::SeekFailed(Duration::ZERO, e.into()))?;
                 decoder.flush();
                 last_output_pts = None;
             } else if !paused {
-                // Reached the end without looping (single play-through).
-                // Stay parked so pause/seek/stop still work, and a later
+                // reached the end without looping (single play-through).
+                // stay parked so pause/seek/stop still work, and a later
                 // seek restarts the stream from the requested position.
                 thread::sleep(Duration::from_millis(50));
             }
         }
 
+        // report what actually produced frames, not what we hoped to use. a
+        // decoder that negotiated hw but only ever emitted software frames
+        // counts as a software fallback.
         if hardware_frame_seen {
             Ok(used_hw)
         } else {
@@ -986,6 +1069,8 @@ impl VideoDecoder {
         match ictx.seek(ts_micros, ..) {
             Ok(()) => {
                 decoder.flush();
+                // a flush alone isn't enough: frames decoded before the seek
+                // can still come out, so drain them into the void.
                 let mut drain = ffmpeg::frame::Video::empty();
                 while decoder.receive_frame(&mut drain).is_ok() {}
                 tracing::info!("Seeked to {:?}", ts);
@@ -998,6 +1083,8 @@ impl VideoDecoder {
         }
     }
 
+    /// pops the oldest prepared frame. none when the queue is empty or its
+    /// lock is poisoned (which means the decode thread is gone anyway).
     pub fn next_frame(&self) -> Option<VideoFrame> {
         self.frame_queue.lock().ok()?.pop_front()
     }
@@ -1022,6 +1109,8 @@ impl VideoDecoder {
     }
 
     pub fn hw_accel_in_use(&self) -> HwAccel {
+        // these numbers are HwAccel::code(); anything else (including "never
+        // set") reads as software.
         match self.hw_in_use.load(Ordering::Acquire) {
             2 => HwAccel::Vaapi,
             3 => HwAccel::Nvdec,
@@ -1031,6 +1120,7 @@ impl VideoDecoder {
     }
 
     pub fn pause(&self) {
+        // just a flag - the decode thread notices within a few ms and parks.
         self.pause_requested.store(true, Ordering::Release);
     }
 
@@ -1044,9 +1134,10 @@ impl VideoDecoder {
         self.control_tx
             .send(DecoderControl::Seek((timestamp, epoch, ack_tx)))
             .map_err(|_| VideoError::ChannelDisconnected)?;
-        // Wait for the decoder to finish or reject this exact request. A
+        // wait for the decoder to finish or reject this exact request. a
         // caller-side timeout would allow the request to execute later and
         // move playback to an abandoned position, so completion is awaited.
+        // the epoch check catches an ack that belongs to an older seek.
         match ack_rx.recv() {
             Ok((ack_epoch, None)) if ack_epoch == epoch => Ok(()),
             Ok((ack_epoch, Some(err))) if ack_epoch == epoch => Err(err),
@@ -1058,6 +1149,8 @@ impl VideoDecoder {
         }
     }
 
+    /// throws away everything queued. used right after a seek, when the
+    /// queued frames belong to the old position.
     pub fn drain(&mut self) {
         if let Ok(mut queue) = self.frame_queue.lock() {
             queue.clear();
@@ -1078,6 +1171,8 @@ impl VideoDecoder {
     }
 
     pub fn is_video_file<P: AsRef<Path>>(path: P) -> bool {
+        // extension sniffing only - the real answer comes from ffmpeg when
+        // the file actually gets opened.
         path.as_ref()
             .extension()
             .and_then(|e| e.to_str())
@@ -1090,8 +1185,8 @@ impl VideoDecoder {
     }
 }
 
-/// Find a decoder for this codec that advertises support for the requested
-/// hardware device context. FFmpeg's default decoder can be a software-only
+/// find a decoder for this codec that advertises support for the requested
+/// hardware device context. ffmpeg's default decoder can be a software-only
 /// implementation (for example libdav1d), even when a hardware decoder for
 /// the same codec is available.
 fn hardware_decoder(id: ffmpeg::codec::Id, hw_accel: HwAccel) -> Option<ffmpeg::Codec> {
@@ -1102,8 +1197,8 @@ fn hardware_decoder(id: ffmpeg::codec::Id, hw_accel: HwAccel) -> Option<ffmpeg::
         HwAccel::Auto | HwAccel::Software => return None,
     };
 
-    // SAFETY: FFmpeg owns the codec registry and returned codec/config pointers;
-    // they remain valid for the process lifetime. The iterator is local.
+    // SAFETY: ffmpeg owns the codec registry and returned codec/config pointers;
+    // they remain valid for the process lifetime. the iterator is local.
     unsafe {
         let mut iterator = std::ptr::null_mut();
         loop {
@@ -1116,6 +1211,9 @@ fn hardware_decoder(id: ffmpeg::codec::Id, hw_accel: HwAccel) -> Option<ffmpeg::
             }
 
             let mut index = 0;
+            // walk this codec's hw configs looking for one that supports our
+            // device type *and* the hw_device_ctx method (some only do
+            // hw_frames_ctx, which we don't set up).
             loop {
                 let config = ffmpeg::ffi::avcodec_get_hw_config(codec, index);
                 if config.is_null() {
@@ -1135,6 +1233,8 @@ fn hardware_decoder(id: ffmpeg::codec::Id, hw_accel: HwAccel) -> Option<ffmpeg::
 }
 
 fn validate_video_dimensions(width: u32, height: u32) -> VideoResult<()> {
+    // two stages: absurd on its face, then an allocation estimate (4 bytes
+    // per pixel) so ffmpeg never gets asked to allocate a bomb.
     if width > MAX_VIDEO_DIMENSION || height > MAX_VIDEO_DIMENSION {
         return Err(VideoError::UnsupportedFormat(format!(
             "video dimensions {width}x{height} exceed the {MAX_VIDEO_DIMENSION}x{MAX_VIDEO_DIMENSION} safety limit"
@@ -1156,9 +1256,9 @@ fn validate_video_dimensions(width: u32, height: u32) -> VideoResult<()> {
     Ok(())
 }
 
-/// Select the hardware pixel format advertised by FFmpeg for the attached
-/// device. Merely attaching `hw_device_ctx` does not make a decoder produce
-/// hardware frames; FFmpeg calls this callback during codec negotiation.
+/// select the hardware pixel format advertised by ffmpeg for the attached
+/// device. merely attaching `hw_device_ctx` does not make a decoder produce
+/// hardware frames; ffmpeg calls this callback during codec negotiation.
 unsafe extern "C" fn select_hw_pixel_format(
     context: *mut ffmpeg::ffi::AVCodecContext,
     formats: *const ffmpeg::ffi::AVPixelFormat,
@@ -1180,6 +1280,7 @@ fn choose_hw_pixel_format(
     device_type: Option<ffmpeg::ffi::AVHWDeviceType>,
     formats: *const ffmpeg::ffi::AVPixelFormat,
 ) -> ffmpeg::ffi::AVPixelFormat {
+    // which hw format our device can actually produce.
     let preferred = match device_type {
         Some(ffmpeg::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA) => {
             ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_CUDA
@@ -1194,6 +1295,7 @@ fn choose_hw_pixel_format(
     };
 
     if preferred != ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_NONE {
+        // the list is NUL-terminated ("none" as sentinel), not length-prefixed.
         let mut current = formats;
         loop {
             let format = unsafe { *current };
@@ -1212,12 +1314,14 @@ fn choose_hw_pixel_format(
 
 fn ensure_ffmpeg_init() -> VideoResult<()> {
     use std::sync::OnceLock;
+    // ffmpeg init is global, so once per process is enough; the Result is
+    // cached so a failure doesn't get retried forever.
     static INIT: OnceLock<Result<(), String>> = OnceLock::new();
     let result = INIT.get_or_init(|| {
         ffmpeg::init().map_err(|e| format!("FFmpeg init: {e}"))?;
-        // Metadata extraction opens the input once on the calling thread so
+        // metadata extraction opens the input once on the calling thread so
         // a failed video never replaces active playback; the decode thread
-        // then opens it a second time for the actual stream. The two opens
+        // then opens it a second time for the actual stream. the two opens
         // are intentional: the first validates cheaply before committing.
         Ok(())
     });
@@ -1227,7 +1331,7 @@ fn ensure_ffmpeg_init() -> VideoResult<()> {
         .map(|_| ())
 }
 
-/// Converts untrusted container timing to a `Duration` without panicking on
+/// converts untrusted container timing to a `Duration` without panicking on
 /// NaN, negative, infinite, or beyond-`Duration::MAX` values.
 fn duration_from_seconds(seconds: f64) -> VideoResult<Duration> {
     if !seconds.is_finite() || seconds < 0.0 {
@@ -1239,13 +1343,13 @@ fn duration_from_seconds(seconds: f64) -> VideoResult<Duration> {
         .map_err(|_| VideoError::InvalidDuration(format!("{seconds} seconds is out of range")))
 }
 
-/// Converts an untrusted presentation timestamp to a `Duration`.
+/// converts an untrusted presentation timestamp to a `Duration`.
 ///
-/// Container PTS values are arbitrary user-controlled data: streams with edit
+/// container pts values are arbitrary user-controlled data: streams with edit
 /// lists start before zero, and `AV_NOPTS_VALUE` can surface as an extreme
 /// negative value. `Duration::from_secs_f64` panics on negative, NaN, and
 /// out-of-range input - and the release profile builds with
-/// `panic = "abort"`, so a malformed PTS would abort the daemon. Returns
+/// `panic = "abort"`, so a malformed pts would abort the daemon. returns
 /// `None` for every timestamp that cannot be represented; the decode loop
 /// drops the frame and keeps playing.
 fn pts_to_duration(
@@ -1257,8 +1361,8 @@ fn pts_to_duration(
     let pts = match timestamp {
         Some(pts) => pts,
         None => {
-            // Missing PTS: fall back to the nominal position of this frame in
-            // the stream. Bounds-checked against 30fps decode leftovers.
+            // missing pts: fall back to the nominal position of this frame in
+            // the stream. bounds-checked against 30fps decode leftovers.
             return Duration::try_from_secs_f64(frame_index as f64 / 30.0).ok();
         }
     };
@@ -1269,23 +1373,26 @@ fn pts_to_duration(
     if !seconds.is_finite() {
         return None;
     }
-    // Some valid containers use an edit list or codec delay that makes the
-    // first PTS negative. Normalize the stream against its first timestamp
+    // some valid containers use an edit list or codec delay that makes the
+    // first pts negative. normalize the stream against its first timestamp
     // instead of dropping those frames and appearing frozen at startup.
     let origin = *pts_origin.get_or_insert(seconds);
     let normalized = seconds - origin;
     if !normalized.is_finite() || normalized < 0.0 {
         return None;
     }
-    // Frames that decode but cannot schedule anywhere (u64::MAX ms and
+    // frames that decode but cannot schedule anywhere (u64::MAX ms and
     // beyond) are dropped; every reasonable container publishes times far
-    // below this.
+    // below this. ten years, for the record.
     let deadline = Duration::from_secs(24 * 3600 * 3650);
     Duration::try_from_secs_f64(normalized)
         .ok()
         .filter(|duration| *duration <= deadline)
 }
 
+/// fps cap for the expensive part of the pipeline. no cap (0) passes
+/// everything; otherwise a frame is due once a full interval has passed since
+/// the last one we let through.
 fn frame_due_for_upload(pts: Duration, max_fps: u32, last_pts: Option<Duration>) -> bool {
     if max_fps == 0 {
         return true;
@@ -1294,6 +1401,9 @@ fn frame_due_for_upload(pts: Duration, max_fps: u32, last_pts: Option<Duration>)
     last_pts.is_none_or(|last| pts.saturating_sub(last) >= interval)
 }
 
+// decoder state helpers. "fallback" is a sticky bit: once we've decoded a
+// software frame from a hardware-negotiated decoder, that counts even if
+// hardware frames resume afterwards (that's what the fallback tests pin).
 const fn software_decoder_state(hardware_attempted: bool) -> DecoderState {
     if hardware_attempted {
         DecoderState::SoftwareFallback
@@ -1319,7 +1429,7 @@ fn observe_software_frame(selected_backend: HwAccel, fallback: &AtomicBool) -> D
     software_decoder_state(fallback.load(Ordering::Acquire))
 }
 
-/// True when any `/sys/class/drm/card*` sibling reports NVIDIA vendor 0x10de.
+/// true when any `/sys/class/drm/card*` sibling reports nvidia vendor 0x10de.
 fn nvidia_gpu_present() -> bool {
     any_nvidia_card(std::path::Path::new("/sys/class/drm"))
 }
@@ -1330,6 +1440,8 @@ fn any_nvidia_card(root: &std::path::Path) -> bool {
     };
     entries.filter_map(|e| e.ok()).any(|entry| {
         let name = entry.file_name().to_string_lossy().into_owned();
+        // skip renderD* and friends - the vendor file lives under card*
+        // entries only.
         if !name.starts_with("card") {
             return false;
         }
@@ -1338,7 +1450,7 @@ fn any_nvidia_card(root: &std::path::Path) -> bool {
     })
 }
 
-/// True when a usable DRM render node exists (`/dev/dri/renderD*`).
+/// true when a usable drm render node exists (`/dev/dri/renderD*`).
 fn vaapi_available() -> bool {
     any_render_node(std::path::Path::new("/dev/dri"))
 }
@@ -1352,8 +1464,8 @@ fn any_render_node(root: &std::path::Path) -> bool {
         .any(|entry| entry.file_name().to_string_lossy().starts_with("renderD"))
 }
 
-/// VA-API render-node candidates in probe order. Enumerates
-/// `/dev/dri/renderD*` so hybrid/multi-GPU systems try every node instead
+/// va-api render-node candidates in probe order. enumerates
+/// `/dev/dri/renderD*` so hybrid/multi-gpu systems try every node instead
 /// of assuming renderD128; falls back to renderD128 when enumeration fails.
 fn vaapi_device_candidates() -> Vec<CString> {
     let mut candidates = Vec::new();
@@ -1379,6 +1491,10 @@ fn vaapi_device_candidates() -> Vec<CString> {
     candidates
 }
 
+/// copies a strided plane into a tightly packed one. ffmpeg pads rows to a
+/// stride, and that padding is garbage we don't want to upload (or count
+/// toward the frame byte budget). every length is checked, since the source
+/// buffer comes from a decoder we only half trust.
 fn copy_packed_rows(
     source: &[u8],
     stride: usize,
@@ -1413,8 +1529,9 @@ fn copy_packed_rows(
     Ok(packed)
 }
 
-/// Converts decoded frames to NV12, avoiding a full-resolution CPU RGB
-/// conversion and reducing queued/uploaded frame bytes versus RGBA.
+/// converts decoded frames to NV12, avoiding a full-resolution cpu RGB
+/// conversion and reducing queued/uploaded frame bytes versus RGBA. the gpu
+/// does the actual YUV -> RGB in `nv12_to_rgb.wgsl`.
 #[allow(clippy::too_many_arguments)]
 fn convert_frame(
     src_frame: &ffmpeg::frame::Video,
@@ -1427,6 +1544,7 @@ fn convert_frame(
     decoder: &ffmpeg::codec::decoder::Video,
 ) -> VideoResult<VideoFrameData> {
     if src_frame.format() == ffmpeg::format::Pixel::NV12 {
+        // already NV12 (the usual result of a hw download): just copy planes.
         let color_space = match decoded_frame.color_space() {
             ffmpeg::color::Space::Unspecified => decoder.color_space(),
             value => value,
@@ -1444,6 +1562,8 @@ fn convert_frame(
         })
     } else {
         let src_format = src_frame.format();
+        // rebuild the scaler only when the source format changes - it's not
+        // cheap to construct.
         if *scaler_src != Some(src_format) {
             *scaler = Some(
                 ffmpeg::software::scaling::context::Context::get(
@@ -1483,6 +1603,8 @@ fn convert_frame(
     }
 }
 
+/// nv12 is a full-res y plane plus a half-res interleaved uv plane (one uv
+/// pair per 2x2 block of pixels).
 fn copy_nv12_planes(frame: &ffmpeg::frame::Video) -> VideoResult<(Vec<u8>, Vec<u8>)> {
     copy_nv12_data(
         frame.data(0),
@@ -1524,6 +1646,8 @@ fn select_yuv_color(
     width: u32,
     height: u32,
 ) -> YuvColorInfo {
+    // the container's tag wins. when it's unspecified, guess from resolution:
+    // anything hd-ish is bt709, the rest is bt601 (the sdtv default).
     let matrix = match space {
         ffmpeg::color::Space::BT470BG | ffmpeg::color::Space::SMPTE170M => YuvMatrix::Bt601,
         ffmpeg::color::Space::BT709 => YuvMatrix::Bt709,
@@ -1540,6 +1664,8 @@ fn select_yuv_color(
 
 impl Drop for VideoDecoder {
     fn drop(&mut self) {
+        // signal, then join: the thread must be gone before the shared state
+        // it writes into is dropped.
         self.stop_flag.store(true, Ordering::Relaxed);
         if let Some(thread) = self.decode_thread.take() {
             let _ = thread.join();
@@ -1553,6 +1679,8 @@ mod tests {
 
     #[test]
     fn output_fps_cap_skips_expensive_frame_preparation() {
+        // 16ms after the last frame is under a 30fps interval (33ms), so it
+        // must be skipped; 34ms is due; 0 means uncapped.
         let last = Duration::ZERO;
         assert!(!frame_due_for_upload(
             Duration::from_millis(16),
@@ -1574,6 +1702,8 @@ mod tests {
 
     #[test]
     fn nvidia_probe_detects_vendor_via_sysfs_layout() {
+        // fake a /sys/class/drm tree: vendor is read from card*/device/vendor,
+        // and the hex is compared case-insensitively.
         let temp = tempfile::tempdir().expect("tempdir");
         let card0 = temp.path().join("card0");
         let card1 = temp.path().join("card1");
@@ -1647,6 +1777,7 @@ mod tests {
 
     #[test]
     fn real_video_seek_lands_near_requested_timestamp() {
+        // needs a real ffmpeg binary; quietly skipped when it's not there.
         let Some((_temp, path)) = make_test_video() else {
             return;
         };
@@ -1686,6 +1817,7 @@ mod tests {
     }
 
     fn make_test_video() -> Option<(tempfile::TempDir, std::path::PathBuf)> {
+        // 2s of testsrc at 10fps, all keyframes so seeks are cheap and exact.
         let temp = tempfile::tempdir().ok()?;
         let path = temp.path().join("seek-test.mp4");
         let status = std::process::Command::new("ffmpeg")
@@ -1843,6 +1975,8 @@ mod tests {
 
     #[test]
     fn selects_yuv_matrix_and_range() {
+        // tagged values win; unspecified ones fall back to resolution-based
+        // guessing (1080p -> bt709, 576p -> bt601).
         assert_eq!(
             select_yuv_color(
                 ffmpeg::color::Space::BT2020NCL,
@@ -1883,6 +2017,8 @@ mod tests {
 
     #[test]
     fn hardware_format_negotiation_selects_only_the_matching_backend() {
+        // cuda device but a list without AV_PIX_FMT_CUDA: decline rather than
+        // pick something the device can't produce.
         let formats = [
             ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_YUV420P,
             ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_CUDA,
@@ -1928,6 +2064,8 @@ mod tests {
     }
 }
 #[test]
+// note: these two live outside `mod tests` (the mod ended above). #[test]
+// still collects them, but it's an odd place for them.
 fn normalizes_negative_start_pts_without_dropping_frames() {
     let time_base = ffmpeg::Rational(1, 1000);
     let mut origin = None;

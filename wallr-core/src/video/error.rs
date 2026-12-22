@@ -4,6 +4,10 @@ use std::path::PathBuf;
 
 pub type VideoResult<T> = Result<T, VideoError>;
 
+/// everything the video path can fail with, roughly grouped by stage:
+/// opening the file, decoding, converting/uploading frames, and playback
+/// plumbing. `EndOfStream` and `QueueFull` double as control flow, not just
+/// failures.
 #[derive(Debug, thiserror::Error)]
 pub enum VideoError {
     #[error("failed to open video file: {path}")]
@@ -73,7 +77,8 @@ pub enum VideoError {
 }
 
 impl VideoError {
-    /// Returns true if this error is recoverable and playback can continue.
+    /// true when playback can keep going - a single bad frame or a full
+    /// queue doesn't mean the rest of the video is broken.
     pub fn is_recoverable(&self) -> bool {
         matches!(
             self,
@@ -81,7 +86,8 @@ impl VideoError {
         )
     }
 
-    /// Returns true if this error indicates hardware acceleration is unavailable.
+    /// true when hardware acceleration is the problem, i.e. the caller
+    /// should retry with the software decoder instead of giving up.
     pub fn is_hardware_unavailable(&self) -> bool {
         matches!(
             self,

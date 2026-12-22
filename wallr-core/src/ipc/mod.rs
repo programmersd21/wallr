@@ -1,5 +1,6 @@
-//! Async IPC transport (Tokio Unix socket server and client).
-//! Command/response vocabulary and validation live in `wallr-common`.
+//! async ipc transport (tokio unix socket server and client), one JSON line
+//! per message.
+//! command/response vocabulary and validation live in `wallr-common`.
 
 pub use wallr_common::ipc::*;
 
@@ -10,23 +11,31 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Semaphore;
 
-/// Maximum response accepted from a daemon. A status/`info` response grows
+/// maximum response accepted from a daemon. a status/`info` response grows
 /// with the output count but is still far below this bound.
 pub const MAX_IPC_RESPONSE_BYTES: usize = 1024 * 1024;
 
+// timeouts, all in one place: connecting and writing are quick or broken,
+// while a response can legitimately take long (video decode, theme
+// generation), so the response and handler get two minutes.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
 const HANDLER_TIMEOUT: Duration = Duration::from_secs(120);
+// in-flight connections; the rest wait in the kernel backlog.
 const MAX_CONCURRENT_CONNECTIONS: usize = 64;
 
+/// transport-level failures only. a command that ran but failed comes back
+/// as a normal `IpcResponse` with `success: false`.
 #[derive(Debug, thiserror::Error)]
 pub enum IpcError {
     #[error("daemon not running: {0}")]
     DaemonNotRunning(String),
     #[error("daemon already running: {0}")]
     AlreadyRunning(String),
+    // the path exists but isn't a socket, or isn't ours. we refuse instead
+    // of deleting something that might be another user's or not a socket.
     #[error(
         "refusing to use IPC socket path {0}: it exists but is not a socket owned by this user"
     )]
@@ -41,30 +50,34 @@ pub enum IpcError {
     Protocol(#[from] serde_json::Error),
 }
 
-/// An exclusively owned, bound Unix-domain IPC socket.
+/// an exclusively owned, bound unix-domain ipc socket.
 ///
-/// The advisory lock file serializes daemon startup so two processes can
-/// never both decide that the socket is stale. The guard removes the socket
+/// the advisory lock file serializes daemon startup so two processes can
+/// never both decide that the socket is stale. the guard removes the socket
 /// on drop, but only when the path still refers to the exact inode created
 /// by this instance, so a successor's socket is never unlinked.
 pub struct IpcSocket {
     path: PathBuf,
     listener: UnixListener,
+    // identity of the bound inode, checked again on drop.
     dev: u64,
     ino: u64,
+    // held for the socket's whole life; the flock dies with the process.
     _lock: std::fs::File,
 }
 
 impl IpcSocket {
-    /// Acquires the socket path and binds a listener.
+    /// acquires the socket path and binds a listener.
     ///
-    /// A live socket is reported as [`IpcError::AlreadyRunning`]. A stale
-    /// socket (connection refused) is removed and replaced. Any other kind
+    /// a live socket is reported as [`IpcError::AlreadyRunning`]. a stale
+    /// socket (connection refused) is removed and replaced. any other kind
     /// of filesystem object at the path is left untouched and rejected.
     pub async fn acquire<P: AsRef<Path>>(path: P) -> Result<Self, IpcError> {
         let path = path.as_ref().to_path_buf();
         let lock_path = socket_lock_path(&path);
         let lock = open_lock_file(&lock_path)?;
+        // non-blocking: if another daemon holds the lock it is running (or
+        // starting), and that's an answer, not a reason to wait.
         lock_exclusive(&lock).map_err(|err| {
             if err.kind() == std::io::ErrorKind::WouldBlock {
                 IpcError::AlreadyRunning(path.to_string_lossy().to_string())
@@ -82,6 +95,8 @@ impl IpcSocket {
                         path.to_string_lossy().to_string(),
                     ));
                 }
+                // without the owner check we could be pointed at another
+                // user's socket and delete it below.
                 // SAFETY: geteuid has no preconditions and does not touch
                 // memory; it only reads the process credentials.
                 let euid = unsafe { libc::geteuid() };
@@ -90,6 +105,8 @@ impl IpcSocket {
                         path.to_string_lossy().to_string(),
                     ));
                 }
+                // a successful connect proves a daemon is alive; refused or
+                // gone is a stale leftover and safe to replace.
                 match UnixStream::connect(&path).await {
                     Ok(_) => {
                         return Err(IpcError::AlreadyRunning(path.to_string_lossy().to_string()));
@@ -115,10 +132,14 @@ impl IpcSocket {
 
         let listener = UnixListener::bind(&path)?;
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // private socket: the ipc can change wallpapers, so other users must
+        // not even connect. on failure, don't leave the socket behind.
         if let Err(err) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)) {
             let _ = std::fs::remove_file(&path);
             return Err(IpcError::Io(err));
         }
+        // stat after binding: this is the inode we just created, and its
+        // identity is what Drop checks before unlinking.
         let metadata = match std::fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
             Err(err) => {
@@ -140,10 +161,10 @@ impl IpcSocket {
         &self.path
     }
 
-    /// Serves IPC connections until the listener fails.
+    /// serves ipc connections until the listener fails.
     ///
-    /// At most [`MAX_CONCURRENT_CONNECTIONS`] connections are handled at
-    /// once. Accepting is gated by the semaphore, so a flood backpressures in
+    /// at most [`MAX_CONCURRENT_CONNECTIONS`] connections are handled at
+    /// once. accepting is gated by the semaphore, so a flood backpressures in
     /// the kernel backlog instead of allocating unbounded tasks.
     pub async fn serve<F, Fut>(self, handler: F) -> Result<(), IpcError>
     where
@@ -167,13 +188,15 @@ impl IpcSocket {
                 }
                 Err(err) => {
                     tracing::error!("IPC accept error: {:?}", err);
+                    // back off a little: a persistent error would otherwise
+                    // spin this loop at full speed.
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             }
         }
     }
 
-    /// Runs [`IpcSocket::serve`] on a detached task.
+    /// runs [`IpcSocket::serve`] on a detached task.
     pub fn spawn<F, Fut>(self, handler: F)
     where
         F: Fn(IpcCommand) -> Fut + Send + Sync + 'static,
@@ -187,7 +210,7 @@ impl IpcSocket {
     }
 }
 
-/// Identity of the bound socket inode, used to clean up safely on paths
+/// identity of the bound socket inode, used to clean up safely on paths
 /// where `Drop` cannot run (for example a process-wide shutdown handler).
 #[derive(Debug, Clone, Copy)]
 pub struct IpcSocketIdentity {
@@ -204,8 +227,9 @@ impl IpcSocket {
     }
 }
 
-/// Removes `path` only when it is still the exact socket inode identified by
-/// `identity`. Returns whether a file was removed.
+/// removes `path` only when it is still the exact socket inode identified by
+/// `identity`. returns whether a file was removed. the path alone is not
+/// enough - a successor daemon may have rebound it to a new inode.
 pub fn remove_socket_if_owned(path: &Path, identity: IpcSocketIdentity) -> bool {
     let owned = std::fs::symlink_metadata(path)
         .is_ok_and(|metadata| existed_as_same_socket(&metadata, identity.dev, identity.ino));
@@ -227,6 +251,8 @@ fn existed_as_same_socket(metadata: &std::fs::Metadata, dev: u64, ino: u64) -> b
 }
 
 fn socket_lock_path(path: &Path) -> PathBuf {
+    // <socket>.lock in the same directory, so it shares the socket's
+    // permissions and gets cleaned up with the runtime dir.
     let mut name = path
         .file_name()
         .map(|name| name.to_os_string())
@@ -237,6 +263,7 @@ fn socket_lock_path(path: &Path) -> PathBuf {
 
 fn open_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
+    // 0600: only this user gets to serialize daemon startup.
     std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -248,6 +275,7 @@ fn open_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
 
 fn lock_exclusive(file: &std::fs::File) -> std::io::Result<()> {
     use std::os::unix::io::AsRawFd;
+    // LOCK_NB: we want to find out someone else holds it, not queue behind them.
     // SAFETY: the fd belongs to `file`, which outlives this call. flock only
     // manipulates kernel lock state for that fd and does not access memory.
     let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
@@ -258,6 +286,9 @@ fn lock_exclusive(file: &std::fs::File) -> std::io::Result<()> {
     }
 }
 
+// one connection = one request line in, one response line out, then closed.
+// everything untrusted is bounded here: request size, read time and handler
+// time.
 async fn handle_connection<F, Fut>(stream: UnixStream, handler: Arc<F>)
 where
     F: Fn(IpcCommand) -> Fut + Send + Sync + 'static,
@@ -265,11 +296,14 @@ where
 {
     let (reader, mut writer) = tokio::io::split(stream);
     let reader = BufReader::new(reader);
+    // take one byte more than the limit so "exactly at the limit" and "over
+    // it" can be told apart
     let mut limited = reader.take((MAX_IPC_BYTES + 1) as u64);
     let mut buf = Vec::with_capacity(1024);
     let response =
         match tokio::time::timeout(REQUEST_TIMEOUT, limited.read_until(b'\n', &mut buf)).await {
             Err(_) => IpcResponse::err("IPC request timed out"),
+            // client hung up without sending anything: nobody to answer.
             Ok(Ok(0)) => return,
             Ok(Ok(_)) if buf.len() > MAX_IPC_BYTES => {
                 IpcResponse::err(format!("request exceeds {MAX_IPC_BYTES} bytes"))
@@ -290,6 +324,8 @@ where
 }
 
 async fn write_response(writer: &mut tokio::io::WriteHalf<UnixStream>, response: &IpcResponse) {
+    // serializing an IpcResponse can't realistically fail, but there is
+    // nothing sensible to send if it does.
     let Ok(res_data) = serde_json::to_vec(response) else {
         return;
     };
@@ -298,10 +334,12 @@ async fn write_response(writer: &mut tokio::io::WriteHalf<UnixStream>, response:
         writer.write_all(b"\n").await?;
         writer.flush().await
     };
+    // a client that stopped reading must not pin this task forever.
     let _ = tokio::time::timeout(WRITE_TIMEOUT, write).await;
 }
 
 async fn read_response(reader: &mut BufReader<UnixStream>) -> Result<Vec<u8>, IpcError> {
+    // same +1 trick as the request side.
     let mut limited = reader.take((MAX_IPC_RESPONSE_BYTES + 1) as u64);
     let mut response_line = Vec::new();
     let read = limited.read_until(b'\n', &mut response_line);
@@ -321,6 +359,9 @@ async fn read_response(reader: &mut BufReader<UnixStream>) -> Result<Vec<u8>, Ip
     }
 }
 
+/// client side: connect, write one json line, read one json line back. a
+/// connect failure almost always just means the daemon isn't running, hence
+/// the error mapping.
 pub async fn send_ipc_command<P: AsRef<Path>>(
     socket_path: P,
     command: IpcCommand,
@@ -356,7 +397,7 @@ pub async fn send_ipc_command<P: AsRef<Path>>(
     Ok(response)
 }
 
-/// Bundled server helper kept for callers that do not need to reserve the
+/// bundled server helper kept for callers that do not need to reserve the
 /// socket before setting up the rest of the daemon.
 pub async fn start_ipc_server<P, F, Fut>(socket_path: P, handler: F) -> Result<(), IpcError>
 where
@@ -397,6 +438,8 @@ mod tests {
 
     #[tokio::test]
     async fn stale_socket_is_replaced_but_regular_files_are_preserved() {
+        // bind then drop: leaves the socket file behind with no listener,
+        // which is exactly the stale case acquire must clean up.
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("wallr.sock");
         drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
@@ -407,6 +450,7 @@ mod tests {
 
         let regular = temp.path().join("not-a-socket");
         std::fs::write(&regular, b"user data").unwrap();
+        // a regular file must be rejected, and must still be there after.
         assert!(matches!(
             IpcSocket::acquire(&regular).await,
             Err(IpcError::UnsafeSocketPath(_))
@@ -435,6 +479,8 @@ mod tests {
         assert!(response.success);
         assert_eq!(response.message.as_deref(), Some("ok"));
 
+        // validation rejects this before the handler ever sees it - the
+        // handler would have answered "unexpected ...".
         let response = send_ipc_command(
             &server_path,
             IpcCommand::Preview {

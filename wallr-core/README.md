@@ -1,19 +1,19 @@
 # wallr-core
 
-wallr's wayland daemon and rendering engine. It contains output management,
+wallr's wayland daemon and rendering engine. it contains output management,
 wgpu rendering, animated image and video playback, theme providers, and ipc.
 
 ```toml
 [dependencies]
-wallr-core = "0.8.12"
+wallr-core = "0.9.0"
 ```
 
-The optional `static-ffmpeg` feature enables static ffmpeg linking when the
-required build libraries are available. In the repository, run
-`scripts/install-static-ffmpeg.sh` to prepare the pinned Linux toolchain.
+the optional `static-ffmpeg` feature enables static ffmpeg linking when the
+required build libraries are available. in the repository, run
+`scripts/install-static-ffmpeg.sh` to prepare the pinned linux toolchain.
 
-- `static-ffmpeg`: statically link FFmpeg
+- `static-ffmpeg`: statically link ffmpeg
 
 ## license
 
-MIT. See [LICENSE](../LICENSE).
+mit. see [license](../LICENSE).

@@ -4,6 +4,8 @@ use anyhow::Result;
 use std::path::Path;
 use tracing::info;
 
+/// what the client asked for on this invocation: skip the theme, override the
+/// provider, or target one monitor.
 #[derive(Debug, Clone)]
 pub struct SetOptions {
     pub no_theme: bool,
@@ -12,6 +14,7 @@ pub struct SetOptions {
     pub monitor: Option<String>,
 }
 
+/// outcome of one `wallr doctor` check.
 #[derive(Debug, Clone)]
 pub enum DiagnosticStatus {
     Pass,
@@ -32,6 +35,7 @@ pub struct DiagnosticReport {
 }
 
 impl DiagnosticReport {
+    /// warns are not failures - only a Fail makes doctor exit non-zero.
     pub fn has_failures(&self) -> bool {
         self.checks
             .iter()
@@ -47,6 +51,8 @@ pub enum WallpaperError {
     Custom(String),
 }
 
+/// the client-side engine: validates the file and drives theme generation and
+/// hooks. actual rendering is the daemon's job.
 pub struct WallpaperEngine {
     pub config: WallrConfig,
 }
@@ -65,6 +71,8 @@ impl WallpaperEngine {
                 status: DiagnosticStatus::Pass,
                 message: "Wayland display socket detected.".to_string(),
             });
+            // layer-shell can only be probed by actually binding it, which
+            // needs the daemon - so this is a warn, not a pass.
             checks.push(DiagnosticCheck {
                     name: "wlr-layer-shell".to_string(),
                     status: DiagnosticStatus::Warn,
@@ -79,6 +87,8 @@ impl WallpaperEngine {
             });
         }
 
+        // which binary each provider actually needs. note pywal's is `wal`,
+        // not `pywal` - that trips people up.
         let provider_binary = match self.config.theme.provider {
             ThemeProvider::Matugen => Some("matugen"),
             ThemeProvider::Wallust => Some("wallust"),
@@ -104,6 +114,8 @@ impl WallpaperEngine {
         }
 
         if let Some(warning) = theme::detect_matugen_loop_risk() {
+            // matugen can end up re-triggering the wallpaper set that started
+            // it; better to warn than to let the user discover it as a fork bomb.
             checks.push(DiagnosticCheck {
                 name: "Infinite Loop Risk".to_string(),
                 status: DiagnosticStatus::Warn,
@@ -137,6 +149,7 @@ impl WallpaperEngine {
         .await
         {
             Ok(result) => result,
+            // the blocking task panicked - the join error is all we get.
             Err(err) => Err(WallpaperError::Custom(format!(
                 "wallpaper task failed: {err}"
             ))),
@@ -155,6 +168,10 @@ impl WallpaperEngine {
         info!("Setting wallpaper to: {:?}", path);
 
         let result = (|| {
+            // order matters: before-hooks fire before we even check the file
+            // exists, and the first `?` stops everything after it - so reload
+            // and after-hooks only run on success, error hooks (below) on
+            // failure.
             theme::run_hooks(&self.config.hooks.before)?;
             self.validate_wallpaper_file(path)?;
             if !options.no_theme {
@@ -171,6 +188,8 @@ impl WallpaperEngine {
             Ok::<(), WallpaperError>(())
         })();
         if result.is_err() {
+            // error hooks are best-effort: their failure must not mask the
+            // original error, hence the ignored result.
             let _ = theme::run_hooks(&self.config.hooks.error);
         }
         result
@@ -189,10 +208,11 @@ impl WallpaperEngine {
     }
 
     pub fn reload(&self) -> Result<(), WallpaperError> {
+        // thin wrapper; the real work is in the blocking variant below.
         self.reload_blocking()
     }
 
-    /// Synchronous implementation for blocking workers; see
+    /// synchronous implementation for blocking workers; see
     /// [`WallpaperEngine::set_wallpaper_blocking`].
     pub fn reload_blocking(&self) -> Result<(), WallpaperError> {
         info!("Running reload commands...");

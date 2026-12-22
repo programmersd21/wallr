@@ -1,3 +1,7 @@
+//! Video pipeline for animated wallpapers: hardware decoding, GPU frame
+//! upload, playback timing and the frame scheduler that decides when the next
+//! frame is due.
+
 pub mod decoder;
 pub mod error;
 pub mod gpu;
