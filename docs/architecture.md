@@ -3,7 +3,7 @@
 `wallr` is the command-line client. `wallr-daemon` owns the wayland
 connection, wallpaper state, rendering, and media playback. the client sends
 commands over a unix socket and starts the daemon directly when configured.
-the daemon uses sctk 0.21 for wayland integration.
+the daemon uses SCTK 0.21 for wayland integration.
 
 ```text
 wallr client ── unix socket ── wallr-daemon ── wayland compositor
