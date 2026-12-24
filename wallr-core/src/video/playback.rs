@@ -127,7 +127,7 @@ impl VideoPlayback {
             metadata,
             first_frame,
         } = prepared;
-        let scheduler = FrameScheduler::new(Some(metadata.duration));
+        let scheduler = FrameScheduler::new(metadata.duration);
         self.stop();
         self.generation.store(generation, Ordering::Release);
         *self.lock_decoder() = Some(decoder);

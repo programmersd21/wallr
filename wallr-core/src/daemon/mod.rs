@@ -2514,6 +2514,14 @@ fn play_video(
                 tracing::warn!("video decoder failed, stopping playback");
                 return;
             }
+            if video_playback.decoder_state() == Some(crate::video::DecoderState::Ended) {
+                // non-looping stream finished and drained. park until a
+                // commit (generation bump), seek, or resume notifies the
+                // pacer instead of polling every 2 ms forever.
+                pacer
+                    .wait_until(std::time::Instant::now() + std::time::Duration::from_secs(86_400));
+                continue;
+            }
             let wait = video_playback
                 .time_until_next_frame_in_generation(commit.generation)
                 .unwrap_or(std::time::Duration::from_millis(2));
@@ -3522,8 +3530,11 @@ impl Daemon {
                                     ));
                                     lines.push(format!("  fps: {:.2}", meta.fps));
                                     lines.push(format!(
-                                        "  duration: {:.2}s",
-                                        meta.duration.as_secs_f64()
+                                        "  duration: {}",
+                                        meta.duration.map_or_else(
+                                            || "unknown".to_string(),
+                                            |d| format!("{:.2}s", d.as_secs_f64())
+                                        )
                                     ));
                                     lines.push(format!(
                                         "  codec: {}",
