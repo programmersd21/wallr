@@ -127,6 +127,11 @@ jobs:
             libxkbcommon-dev \
             libegl-dev \
             libgles-dev \
+            libavcodec-dev \
+            libavformat-dev \
+            libavutil-dev \
+            libswresample-dev \
+            libswscale-dev \
             libx11-dev \
             libasound2-dev \
             libudev-dev \
