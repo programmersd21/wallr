@@ -84,6 +84,7 @@ jobs:
             libavcodec-dev \
             libavformat-dev \
             libavutil-dev \
+            libswresample-dev \
             libswscale-dev \
             pkg-config
 
