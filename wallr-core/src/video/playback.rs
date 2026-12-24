@@ -127,7 +127,7 @@ impl VideoPlayback {
             metadata,
             first_frame,
         } = prepared;
-        let scheduler = FrameScheduler::new(metadata.duration);
+        let scheduler = FrameScheduler::new(Some(metadata.duration));
         self.stop();
         self.generation.store(generation, Ordering::Release);
         *self.lock_decoder() = Some(decoder);
@@ -194,7 +194,9 @@ impl VideoPlayback {
         let scheduler = scheduler.as_mut().ok_or_else(|| {
             VideoError::SeekFailed(timestamp, anyhow::anyhow!("no video is playing"))
         })?;
-        if timestamp > scheduler.duration() {
+        if let Some(duration) = scheduler.duration()
+            && timestamp > duration
+        {
             return Err(VideoError::SeekFailed(
                 timestamp,
                 anyhow::anyhow!("Position exceeds video duration"),
@@ -386,7 +388,7 @@ mod tests {
     #[test]
     fn retains_future_frame_until_due() {
         // a frame ahead of its time must stay buffered, not be dropped...
-        let mut scheduler = FrameScheduler::new(Duration::from_secs(1));
+        let mut scheduler = FrameScheduler::new(Some(Duration::from_secs(1)));
         let mut pending = None;
         let mut frames = VecDeque::from([frame(0), frame(100)]);
 
@@ -408,7 +410,7 @@ mod tests {
 
     #[test]
     fn scheduler_rejects_seek_beyond_duration_and_keeps_position() {
-        let mut scheduler = FrameScheduler::new(Duration::from_secs(2));
+        let mut scheduler = FrameScheduler::new(Some(Duration::from_secs(2)));
         scheduler.seek(Duration::from_millis(500)).unwrap();
         let before = scheduler.current_position();
         assert!(scheduler.seek(Duration::from_secs(3)).is_err());
@@ -419,7 +421,7 @@ mod tests {
     fn selects_latest_due_frame() {
         // ...and when several frames are late, the newest one wins so we
         // don't play the backlog in slow motion.
-        let mut scheduler = FrameScheduler::new(Duration::from_secs(1));
+        let mut scheduler = FrameScheduler::new(Some(Duration::from_secs(1)));
         scheduler.seek(Duration::from_millis(50)).unwrap();
         let mut pending = None;
         let mut frames = VecDeque::from([frame(0), frame(16), frame(32), frame(100)]);
