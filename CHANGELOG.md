@@ -1,5 +1,20 @@
 # changelog
 
+## [0.10.0] - 2026-12-24
+
+### added
+
+- bumped to **0.10.0**; added watchdog stall detector and bounded replacement queue.
+- fixed missing-PTS fallback persistence across loop wraps (`decoder.rs:1361`).
+- EOF now calls `send_eof()` and drains delayed frames before exiting the decoder thread.
+- pause no longer discards an already-pulled packet; held packets survive resume cycles.
+- hardware-transfer errors are logged and retried once instead of being skipped forever.
+- drop join timeout prevents unbounded freezes when a decode thread stalls in FFmpeg.
+- fractional scale buffer updates on width/height change; theme cache pruning by content hash.
+- APNG classified as non-animated and excluded from fast path/upload.
+- single-word reload entry now reloads target process (SIGUSR2 fix).
+- CI updated to check version **0.10.0**, include headless compositor smoke test, and filter `flake.nix`/`flake.lock`.
+
 ## [0.9.0] - 2026-12-22
 
 ### added
