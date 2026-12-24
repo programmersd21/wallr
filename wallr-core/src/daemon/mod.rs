@@ -32,6 +32,10 @@ use wayland_client::{
     globals::registry_queue_init,
     protocol::{wl_compositor, wl_output, wl_surface},
 };
+use wayland_protocols::wp::fractional_scale::v1::client::{
+    wp_fractional_scale_manager_v1::{self, WpFractionalScaleManagerV1},
+    wp_fractional_scale_v1::{self, WpFractionalScaleV1},
+};
 use wayland_protocols::wp::viewporter::client::{
     wp_viewport::{self, WpViewport},
     wp_viewporter::{self, WpViewporter},
@@ -101,7 +105,80 @@ struct OutputInfo {
     width: u32,
     height: u32,
     scale_factor: i32,
+    transform: wl_output::Transform,
     wl_output: wl_output::WlOutput,
+}
+
+fn transform_swaps_dimensions(transform: wl_output::Transform) -> bool {
+    matches!(
+        transform,
+        wl_output::Transform::_90
+            | wl_output::Transform::_270
+            | wl_output::Transform::Flipped90
+            | wl_output::Transform::Flipped270
+    )
+}
+
+fn transformed_output_dimensions(
+    width: u32,
+    height: u32,
+    transform: wl_output::Transform,
+) -> (u32, u32) {
+    if transform_swaps_dimensions(transform) {
+        (height, width)
+    } else {
+        (width, height)
+    }
+}
+
+fn fractional_buffer_dimensions(logical: (u32, u32), scale: u32) -> (u32, u32) {
+    let scaled = |dimension: u32| {
+        ((u64::from(dimension) * u64::from(scale) + 60) / 120).clamp(1, u64::from(u32::MAX)) as u32
+    };
+    (scaled(logical.0), scaled(logical.1))
+}
+
+fn unique_output_name(candidate: &str, id: u32, existing: &[String]) -> String {
+    if !existing.iter().any(|name| name == candidate) {
+        return candidate.to_string();
+    }
+
+    let base = format!("{candidate}-{id}");
+    if !existing.iter().any(|name| name == &base) {
+        return base;
+    }
+
+    let mut suffix = 2u32;
+    loop {
+        let name = format!("{base}-{suffix}");
+        if !existing.iter().any(|existing| existing == &name) {
+            return name;
+        }
+        suffix = suffix.saturating_add(1);
+    }
+}
+
+fn configured_wallpaper_path(
+    config: &crate::config::WallpaperConfig,
+    monitor: &str,
+) -> Option<std::path::PathBuf> {
+    config
+        .monitors
+        .iter()
+        .find(|entry| entry.name == monitor)
+        .and_then(|entry| entry.file.as_deref())
+        .or(config.default.as_deref())
+        .and_then(|path| crate::config::expand_path(path).ok())
+}
+
+fn scaling_mode_code(mode: &crate::config::ScalingMode) -> u32 {
+    match mode {
+        crate::config::ScalingMode::Fill => 0,
+        crate::config::ScalingMode::Fit => 1,
+        crate::config::ScalingMode::Stretch => 2,
+        crate::config::ScalingMode::Center => 3,
+        crate::config::ScalingMode::Tile => 4,
+    }
 }
 
 /// ties an output id to its render state, plus an `active` flag so detached
@@ -111,6 +188,283 @@ struct OutputLifecycle {
     name: String,
     render_state: std::sync::Arc<tokio::sync::Mutex<RenderState>>,
     active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+enum ThemeJob {
+    Before {
+        hooks: Vec<String>,
+        error_hooks: Vec<String>,
+        reply: tokio::sync::oneshot::Sender<Result<(), String>>,
+    },
+    After {
+        generation: u64,
+        config: Box<WallrConfig>,
+        path: std::path::PathBuf,
+        options: SetOptions,
+    },
+}
+
+#[derive(Clone)]
+struct ThemeJobQueue {
+    sender: crossbeam_channel::Sender<ThemeJob>,
+    receiver: crossbeam_channel::Receiver<ThemeJob>,
+    submit_lock: Arc<std::sync::Mutex<()>>,
+    last_error: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl ThemeJobQueue {
+    fn start(generation: Arc<std::sync::atomic::AtomicU64>) -> std::io::Result<Self> {
+        let (sender, receiver) = crossbeam_channel::bounded::<ThemeJob>(1);
+        let worker_receiver = receiver.clone();
+        let last_error = Arc::new(std::sync::Mutex::new(None));
+        let worker_error = last_error.clone();
+        std::thread::Builder::new()
+            .name("wallr-theme".into())
+            .spawn(move || {
+                while let Ok(job) = worker_receiver.recv() {
+                    match job {
+                        ThemeJob::Before {
+                            hooks,
+                            error_hooks,
+                            reply,
+                        } => {
+                            let result = crate::theme::run_hooks(&hooks);
+                            if result.is_err() {
+                                let _ = crate::theme::run_hooks(&error_hooks);
+                            }
+                            let _ = reply.send(result.map_err(|error| error.to_string()));
+                        }
+                        ThemeJob::After {
+                            generation: job_generation,
+                            config,
+                            path,
+                            options,
+                        } => {
+                            if generation.load(Ordering::Acquire) != job_generation {
+                                continue;
+                            }
+                            let mut engine = match WallpaperEngine::new(*config) {
+                                Ok(engine) => engine,
+                                Err(error) => {
+                                    set_theme_error_if_current(
+                                        &generation,
+                                        &worker_error,
+                                        job_generation,
+                                        Some(format!("theme setup failed: {error}")),
+                                    );
+                                    tracing::warn!(
+                                        "post-render theme setup failed for {path:?}: {error}"
+                                    );
+                                    continue;
+                                }
+                            };
+                            let result = engine.set_wallpaper_after_apply_blocking(&path, &options);
+                            let message = result
+                                .as_ref()
+                                .err()
+                                .map(|error| format!("post-apply hooks/theme failed: {error}"));
+                            set_theme_error_if_current(
+                                &generation,
+                                &worker_error,
+                                job_generation,
+                                message,
+                            );
+                            if let Err(error) = result {
+                                tracing::warn!(
+                                    "post-render hooks/theme failed for {path:?}: {error}"
+                                );
+                            }
+                        }
+                    }
+                }
+            })?;
+        Ok(Self {
+            sender,
+            receiver,
+            submit_lock: Arc::new(std::sync::Mutex::new(())),
+            last_error,
+        })
+    }
+
+    fn last_error(&self) -> Option<String> {
+        self.last_error.lock().ok()?.clone()
+    }
+
+    fn submit(&self, job: ThemeJob) {
+        let _guard = self
+            .submit_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if enqueue_latest(&self.sender, &self.receiver, job).is_err() {
+            tracing::warn!("theme worker has stopped; wallpaper remains applied");
+        }
+    }
+}
+
+fn set_theme_error_if_current(
+    generation: &std::sync::atomic::AtomicU64,
+    last_error: &std::sync::Mutex<Option<String>>,
+    job_generation: u64,
+    error: Option<String>,
+) {
+    if generation.load(Ordering::Acquire) == job_generation
+        && let Ok(mut last_error) = last_error.lock()
+    {
+        *last_error = error;
+    }
+}
+
+async fn run_before_hooks(queue: &ThemeJobQueue, config: &WallrConfig) -> Result<(), String> {
+    if config.hooks.before.is_empty() {
+        return Ok(());
+    }
+    let (reply, result) = tokio::sync::oneshot::channel();
+    queue.submit(ThemeJob::Before {
+        hooks: config.hooks.before.clone(),
+        error_hooks: config.hooks.error.clone(),
+        reply,
+    });
+    result
+        .await
+        .map_err(|_| "before hook request was superseded".to_string())?
+}
+
+fn queue_after_hooks(
+    queue: &ThemeJobQueue,
+    generation: &std::sync::atomic::AtomicU64,
+    config: WallrConfig,
+    path: std::path::PathBuf,
+    options: SetOptions,
+) {
+    let generation = generation.fetch_add(1, Ordering::AcqRel) + 1;
+    queue.submit(ThemeJob::After {
+        generation,
+        config: Box::new(config),
+        path,
+        options,
+    });
+}
+
+fn enqueue_latest<T>(
+    sender: &crossbeam_channel::Sender<T>,
+    receiver: &crossbeam_channel::Receiver<T>,
+    mut value: T,
+) -> Result<(), ()> {
+    loop {
+        match sender.try_send(value) {
+            Ok(()) => return Ok(()),
+            Err(crossbeam_channel::TrySendError::Full(returned)) => {
+                value = returned;
+                if receiver.try_recv().is_err() {
+                    std::thread::yield_now();
+                }
+            }
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => return Err(()),
+        }
+    }
+}
+
+type RenderTask = Box<dyn FnOnce() + Send + 'static>;
+
+enum RenderJob {
+    Run(RenderTask),
+    Stop,
+}
+
+struct RenderWorker {
+    sender: crossbeam_channel::Sender<RenderJob>,
+    receiver: crossbeam_channel::Receiver<RenderJob>,
+    running: Arc<std::sync::Mutex<bool>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl RenderWorker {
+    fn new() -> Self {
+        let (sender, receiver) = crossbeam_channel::bounded(1);
+        Self {
+            sender,
+            receiver,
+            running: Arc::new(std::sync::Mutex::new(false)),
+            thread: None,
+        }
+    }
+
+    fn submit(&mut self, task: RenderTask) -> std::io::Result<()> {
+        let mut running = self
+            .running
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !*running {
+            if self
+                .thread
+                .as_ref()
+                .is_some_and(|thread| thread.is_finished())
+                && let Some(thread) = self.thread.take()
+            {
+                let _ = thread.join();
+            }
+            let receiver = self.receiver.clone();
+            let worker_running = self.running.clone();
+            *running = true;
+            self.thread = match std::thread::Builder::new()
+                .name("wallr-render".into())
+                .spawn(move || {
+                    loop {
+                        match receiver.recv_timeout(std::time::Duration::from_secs(10)) {
+                            Ok(RenderJob::Run(task)) => {
+                                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(task))
+                                    .is_err()
+                                {
+                                    tracing::error!("output render worker task panicked");
+                                }
+                            }
+                            Ok(RenderJob::Stop)
+                            | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                                break;
+                            }
+                            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                                let mut running = worker_running
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                if receiver.is_empty() {
+                                    *running = false;
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    *worker_running
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = false;
+                }) {
+                Ok(thread) => Some(thread),
+                Err(error) => {
+                    *running = false;
+                    return Err(error);
+                }
+            };
+        }
+        enqueue_latest(&self.sender, &self.receiver, RenderJob::Run(task)).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "render worker stopped")
+        })
+    }
+}
+
+impl Drop for RenderWorker {
+    fn drop(&mut self) {
+        let _ = enqueue_latest(&self.sender, &self.receiver, RenderJob::Stop);
+        if let Some(thread) = self.thread.take() {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !thread.is_finished() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if thread.is_finished() {
+                let _ = thread.join();
+            } else {
+                tracing::warn!("output render worker did not stop within 2s; detaching it");
+            }
+        }
+    }
 }
 
 /// everything the wayland callbacks share: protocol state, outputs, surfaces,
@@ -124,6 +478,10 @@ struct WaylandState {
     surfaces: Vec<(u32, LayerSurface)>,
     viewporter: Option<WpViewporter>,
     viewports: std::collections::HashMap<u32, WpViewport>,
+    fractional_scale_manager: Option<WpFractionalScaleManagerV1>,
+    fractional_scales: std::collections::HashMap<u32, WpFractionalScaleV1>,
+    preferred_scales: std::collections::HashMap<u32, u32>,
+    logical_sizes: std::collections::HashMap<u32, (u32, u32)>,
     output_lifecycles: std::collections::HashMap<u32, OutputLifecycle>,
     pending_restores: std::collections::HashSet<u32>,
     shm_reaper: std::sync::Arc<tokio::sync::Notify>,
@@ -178,24 +536,144 @@ impl ProvidesRegistryState for WaylandState {
     registry_handlers![OutputState,];
 }
 
+fn schedule_output_geometry_refresh(lifecycle: OutputLifecycle, width: u32, height: u32) {
+    tokio::spawn(async move {
+        if !lifecycle.active.load(Ordering::Acquire) || width == 0 || height == 0 {
+            return;
+        }
+        let (path, scaling_mode, effect, was_paused) = {
+            let mut state = lifecycle.render_state.lock().await;
+            state.width = width;
+            state.height = height;
+            let path = state.last_wallpaper.clone();
+            let scaling_mode = state.scaling_mode;
+            let effect = state.current_effect.clone().unwrap_or_else(|| {
+                crate::animation::Effect::Fade(crate::animation::FadeParams::default())
+            });
+            let was_paused =
+                state.video_playback.is_paused() || state.gif_paused.load(Ordering::Acquire);
+            state.last_wallpaper_source = None;
+            if let Some(gpu) = state.gpu.as_ref()
+                && let Ok(shared) = state.renderer.lock()
+                && let Some(renderer) = shared.as_ref()
+            {
+                gpu.surface.configure(
+                    &renderer.device,
+                    &wgpu::SurfaceConfiguration {
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                        format: gpu.format,
+                        width,
+                        height,
+                        present_mode: wgpu::PresentMode::Fifo,
+                        alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+                        view_formats: vec![],
+                        color_space: wgpu::SurfaceColorSpace::default(),
+                        desired_maximum_frame_latency: 1,
+                    },
+                );
+            }
+            (path, scaling_mode, effect, was_paused)
+        };
+
+        let Some(path) = path else { return };
+        if let Err(error) =
+            set_wallpaper_with_retry(&lifecycle.render_state, &path, &effect, 0, scaling_mode).await
+        {
+            tracing::warn!(
+                "could not redraw {} after output geometry changed: {error}",
+                lifecycle.name
+            );
+            return;
+        }
+        if was_paused && lifecycle.active.load(Ordering::Acquire) {
+            let state = lifecycle.render_state.lock().await;
+            state.video_playback.pause();
+            state.gif_paused.store(true, Ordering::Release);
+        }
+    });
+}
+
 // required boilerplate: we bind the compositor global, so we must implement its
-// handler. none of these events matter to a wallpaper.
+// handler. surface scale and transform changes can happen without an output
+// mode event, so refresh the active wallpaper after applying their pending state.
 impl CompositorHandler for WaylandState {
     fn scale_factor_changed(
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _surface: &wl_surface::WlSurface,
-        _new_factor: i32,
+        surface: &wl_surface::WlSurface,
+        new_factor: i32,
     ) {
+        let Some(output_id) = self
+            .surfaces
+            .iter()
+            .find_map(|(id, layer)| (layer.wl_surface().id() == surface.id()).then_some(*id))
+        else {
+            return;
+        };
+        let Some(output) = self.outputs.get_mut(&output_id) else {
+            return;
+        };
+        let new_factor = new_factor.max(1);
+        if self.fractional_scales.contains_key(&output_id) {
+            output.scale_factor = new_factor;
+            return;
+        }
+        if output.scale_factor == new_factor {
+            return;
+        }
+        output.scale_factor = new_factor;
+        surface.set_buffer_scale(if self.viewports.contains_key(&output_id) {
+            1
+        } else {
+            new_factor
+        });
+        if let Some(viewport) = self.viewports.get(&output_id) {
+            viewport.set_destination(
+                (output.width / new_factor as u32).max(1) as i32,
+                (output.height / new_factor as u32).max(1) as i32,
+            );
+        }
+        if let Some(lifecycle) = self.output_lifecycles.get(&output_id).cloned() {
+            schedule_output_geometry_refresh(lifecycle, output.width, output.height);
+        }
     }
     fn transform_changed(
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _surface: &wl_surface::WlSurface,
-        _new_transform: wl_output::Transform,
+        surface: &wl_surface::WlSurface,
+        new_transform: wl_output::Transform,
     ) {
+        let Some(output_id) = self
+            .surfaces
+            .iter()
+            .find_map(|(id, layer)| (layer.wl_surface().id() == surface.id()).then_some(*id))
+        else {
+            return;
+        };
+        let Some(output) = self.outputs.get_mut(&output_id) else {
+            return;
+        };
+        if output.transform == new_transform {
+            return;
+        }
+        if transform_swaps_dimensions(output.transform) != transform_swaps_dimensions(new_transform)
+        {
+            std::mem::swap(&mut output.width, &mut output.height);
+        }
+        output.transform = new_transform;
+        surface.set_buffer_transform(new_transform);
+        if let Some(viewport) = self.viewports.get(&output_id) {
+            let scale = output.scale_factor.max(1) as u32;
+            viewport.set_destination(
+                (output.width / scale).max(1) as i32,
+                (output.height / scale).max(1) as i32,
+            );
+        }
+        if let Some(lifecycle) = self.output_lifecycles.get(&output_id).cloned() {
+            schedule_output_geometry_refresh(lifecycle, output.width, output.height);
+        }
     }
     fn frame(
         &mut self,
@@ -261,6 +739,67 @@ impl Dispatch<WpViewport, ()> for WaylandState {
     }
 }
 
+impl Dispatch<WpFractionalScaleManagerV1, ()> for WaylandState {
+    fn event(
+        _state: &mut WaylandState,
+        _proxy: &WpFractionalScaleManagerV1,
+        _event: wp_fractional_scale_manager_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<WaylandState>,
+    ) {
+    }
+}
+
+impl Dispatch<WpFractionalScaleV1, ()> for WaylandState {
+    fn event(
+        state: &mut WaylandState,
+        proxy: &WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<WaylandState>,
+    ) {
+        let scale = match event {
+            wp_fractional_scale_v1::Event::PreferredScale { scale } => scale,
+            _ => return,
+        };
+        if scale == 0 {
+            tracing::warn!("compositor sent an invalid fractional scale of zero");
+            return;
+        }
+        let Some(output_id) = state
+            .fractional_scales
+            .iter()
+            .find_map(|(id, scale_proxy)| (scale_proxy.id() == proxy.id()).then_some(*id))
+        else {
+            return;
+        };
+        if state.preferred_scales.get(&output_id) == Some(&scale) {
+            return;
+        }
+        state.preferred_scales.insert(output_id, scale);
+        let Some(logical_size) = state.logical_sizes.get(&output_id).copied() else {
+            return;
+        };
+        let (width, height) = fractional_buffer_dimensions(logical_size, scale);
+        let lifecycle = if let Some(output) = state.outputs.get_mut(&output_id) {
+            if (output.width, output.height) == (width, height) {
+                None
+            } else {
+                output.width = width;
+                output.height = height;
+                state.output_lifecycles.get(&output_id).cloned()
+            }
+        } else {
+            None
+        };
+        if let Some(lifecycle) = lifecycle {
+            schedule_output_geometry_refresh(lifecycle, width, height);
+        }
+    }
+}
+
 /// logical size to hand to wp_viewport. the compositor is allowed to send a
 /// configure with only one dimension (or none) non-zero, so a missing one is
 /// derived from the physical size's aspect ratio. none means "no usable
@@ -289,13 +828,239 @@ fn viewport_destination(configured: (u32, u32), physical: (u32, u32)) -> Option<
 #[cfg(test)]
 mod viewport_tests {
     use super::{
-        VideoPresentAction, advance_gif_slots, clamp_max_fps, clamp_preload_frames,
-        crop_fill_to_output, is_transient_wallpaper_error, is_usable_wallpaper_file,
-        next_gif_frame_boundary, persist_wallpaper_at, read_wallpaper_state, sort_named_targets,
-        validate_live_config, video_present_action, viewport_destination, wallpaper_source_id,
-        write_wallpaper_state,
+        LivePacer, RenderWorker, VideoPresentAction, WallpaperSettings, advance_gif_slots,
+        clamp_max_fps, clamp_preload_frames, configured_wallpaper_path, crop_fill_to_output,
+        enqueue_latest, fractional_buffer_dimensions, is_transient_wallpaper_error,
+        is_unsupported_animated_format, is_usable_wallpaper_file, next_gif_frame_boundary,
+        persist_wallpaper_at, read_wallpaper_settings, read_wallpaper_state, safe_state_component,
+        set_theme_error_if_current, sort_named_targets, transformed_output_dimensions,
+        transition_frame_complete, unique_output_name, validate_live_config, video_present_action,
+        video_restart_backoff, video_stall_timeout, viewport_destination, wallpaper_source_id,
+        write_wallpaper_settings, write_wallpaper_state,
     };
     use crate::renderer::FrameStatus;
+
+    #[test]
+    fn live_pacer_does_not_lose_notify_before_wait() {
+        let pacer = LivePacer::new();
+        let revision = pacer.revision();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        pacer.notify();
+
+        let started = std::time::Instant::now();
+        pacer.wait_until_after(revision, deadline);
+
+        assert!(started.elapsed() < std::time::Duration::from_millis(100));
+    }
+
+    #[test]
+    fn transition_waits_for_presented_final_frame() {
+        assert!(!transition_frame_complete(1.0, FrameStatus::TimedOut));
+        assert!(!transition_frame_complete(1.0, FrameStatus::Lost));
+        assert!(transition_frame_complete(1.0, FrameStatus::Presented));
+        assert!(!transition_frame_complete(0.99, FrameStatus::Presented));
+    }
+
+    #[test]
+    fn duplicate_output_names_get_unique_stable_keys() {
+        let existing = vec!["Acme Panel".to_string(), "Acme Panel-8".to_string()];
+        assert_eq!(
+            unique_output_name("Acme Panel", 8, &existing),
+            "Acme Panel-8-2"
+        );
+        assert_eq!(
+            unique_output_name("Different Panel", 9, &existing),
+            "Different Panel"
+        );
+    }
+
+    #[test]
+    fn monitor_wallpaper_overrides_global_default() {
+        let config = crate::config::WallpaperConfig {
+            default: Some("/wallpapers/default.png".into()),
+            monitors: vec![crate::config::MonitorConfig {
+                name: "DP-2".into(),
+                file: Some("/wallpapers/monitor.png".into()),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            configured_wallpaper_path(&config, "DP-2"),
+            Some(std::path::PathBuf::from("/wallpapers/monitor.png"))
+        );
+        assert_eq!(
+            configured_wallpaper_path(&config, "DP-1"),
+            Some(std::path::PathBuf::from("/wallpapers/default.png"))
+        );
+    }
+
+    #[test]
+    fn unsafe_monitor_names_cannot_escape_state_directories() {
+        assert_eq!(safe_state_component("DP-1"), "DP-1");
+        assert_eq!(safe_state_component("../outside"), "2e2e2f6f757473696465");
+        assert_ne!(safe_state_component("."), ".");
+    }
+
+    #[test]
+    fn wallpaper_scaling_and_fps_settings_round_trip() {
+        let directory = std::env::temp_dir().join(format!(
+            "wallr-settings-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        write_wallpaper_settings(
+            &directory,
+            "DP-1",
+            WallpaperSettings {
+                scaling_mode: 3,
+                max_fps: Some(24),
+            },
+        )
+        .unwrap();
+        let settings = read_wallpaper_settings(&directory, "DP-1").unwrap();
+        assert_eq!(settings.scaling_mode, 3);
+        assert_eq!(settings.max_fps, Some(24));
+
+        write_wallpaper_settings(
+            &directory,
+            "DP-2",
+            WallpaperSettings {
+                scaling_mode: 1,
+                max_fps: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_wallpaper_settings(&directory, "DP-2").unwrap().max_fps,
+            None
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn theme_queue_keeps_only_the_newest_pending_job() {
+        let (sender, receiver) = crossbeam_channel::bounded(1);
+        sender.try_send(1).unwrap();
+        enqueue_latest(&sender, &receiver, 2).unwrap();
+        assert_eq!(receiver.try_recv().unwrap(), 2);
+    }
+
+    #[test]
+    fn render_worker_keeps_only_the_latest_pending_request() {
+        let mut worker = RenderWorker::new();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        worker
+            .submit(Box::new(move || {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+            }))
+            .unwrap();
+        started_rx.recv().unwrap();
+        worker
+            .submit(Box::new({
+                let result_tx = result_tx.clone();
+                move || {
+                    let _ = result_tx.send(1);
+                }
+            }))
+            .unwrap();
+        worker
+            .submit(Box::new(move || {
+                let _ = result_tx.send(2);
+            }))
+            .unwrap();
+        release_tx.send(()).unwrap();
+
+        assert_eq!(
+            result_rx.recv_timeout(std::time::Duration::from_secs(1)),
+            Ok(2)
+        );
+        assert!(result_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn output_transform_swaps_dimensions_for_quarter_turns() {
+        use wayland_client::protocol::wl_output::Transform;
+        for transform in [
+            Transform::_90,
+            Transform::_270,
+            Transform::Flipped90,
+            Transform::Flipped270,
+        ] {
+            assert_eq!(
+                transformed_output_dimensions(1920, 1080, transform),
+                (1080, 1920)
+            );
+        }
+        assert_eq!(
+            transformed_output_dimensions(1920, 1080, Transform::Normal),
+            (1920, 1080)
+        );
+    }
+
+    #[test]
+    fn fractional_scale_rounds_buffer_dimensions_to_nearest_pixel() {
+        assert_eq!(
+            fractional_buffer_dimensions((1920, 1080), 120),
+            (1920, 1080)
+        );
+        assert_eq!(
+            fractional_buffer_dimensions((1920, 1080), 150),
+            (2400, 1350)
+        );
+        assert_eq!(fractional_buffer_dimensions((1, 1), 180), (2, 2));
+        assert_eq!(fractional_buffer_dimensions((0, 0), 120), (1, 1));
+    }
+
+    #[test]
+    fn video_watchdog_uses_frame_rate_aware_timeout_and_bounded_backoff() {
+        assert_eq!(video_stall_timeout(None), std::time::Duration::from_secs(5));
+        assert_eq!(
+            video_stall_timeout(Some(0.5)),
+            std::time::Duration::from_secs(8)
+        );
+        assert_eq!(
+            video_stall_timeout(Some(0.01)),
+            std::time::Duration::from_secs(60)
+        );
+        assert_eq!(video_restart_backoff(0), std::time::Duration::from_secs(1));
+        assert_eq!(video_restart_backoff(1), std::time::Duration::from_secs(2));
+        assert_eq!(video_restart_backoff(2), std::time::Duration::from_secs(4));
+        assert_eq!(video_restart_backoff(3), std::time::Duration::from_secs(4));
+    }
+
+    #[test]
+    fn theme_status_ignores_stale_jobs_and_clears_after_current_success() {
+        let generation = std::sync::atomic::AtomicU64::new(5);
+        let last_error = std::sync::Mutex::new(None);
+
+        set_theme_error_if_current(&generation, &last_error, 4, Some("stale".into()));
+        assert_eq!(*last_error.lock().unwrap(), None);
+
+        set_theme_error_if_current(&generation, &last_error, 5, Some("hook failed".into()));
+        assert_eq!(*last_error.lock().unwrap(), Some("hook failed".into()));
+
+        set_theme_error_if_current(&generation, &last_error, 5, None);
+        assert_eq!(*last_error.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn apng_is_rejected_instead_of_being_shown_as_a_static_frame() {
+        assert!(is_unsupported_animated_format(std::path::Path::new(
+            "wallpaper.apng"
+        )));
+        assert!(is_unsupported_animated_format(std::path::Path::new(
+            "wallpaper.APNG"
+        )));
+        assert!(!is_unsupported_animated_format(std::path::Path::new(
+            "wallpaper.gif"
+        )));
+    }
 
     #[test]
     fn crops_cover_scaled_static_image_to_output_dimensions() {
@@ -564,6 +1329,28 @@ impl LayerShellHandler for WaylandState {
             tracing::debug!(
                 "Configured viewport destination for output {output_id}: {logical_width}x{logical_height}"
             );
+            self.logical_sizes
+                .insert(output_id, (logical_width as u32, logical_height as u32));
+            if let Some(scale) = self.preferred_scales.get(&output_id).copied() {
+                let (width, height) = fractional_buffer_dimensions(
+                    (logical_width as u32, logical_height as u32),
+                    scale,
+                );
+                let lifecycle = if let Some(output) = self.outputs.get_mut(&output_id) {
+                    if (output.width, output.height) != (width, height) {
+                        output.width = width;
+                        output.height = height;
+                        self.output_lifecycles.get(&output_id).cloned()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(lifecycle) = lifecycle {
+                    schedule_output_geometry_refresh(lifecycle, width, height);
+                }
+            }
         }
         if !self.pending_restores.remove(&output_id) {
             return;
@@ -579,11 +1366,17 @@ impl LayerShellHandler for WaylandState {
             return;
         };
 
+        let wallpaper_config = self
+            .hotplug
+            .as_ref()
+            .map(|hotplug| hotplug.config.wallpaper.clone())
+            .unwrap_or_default();
         tokio::spawn(async move {
             if !lifecycle.active.load(Ordering::SeqCst) {
                 return;
             }
-            restore_cached_wallpaper(&lifecycle.name, &lifecycle.render_state).await;
+            restore_cached_wallpaper(&lifecycle.name, &lifecycle.render_state, &wallpaper_config)
+                .await;
 
             let mut states = render_states.lock().await;
             if lifecycle.active.load(Ordering::SeqCst) {
@@ -620,6 +1413,7 @@ impl OutputHandler for WaylandState {
             width: 1920,
             height: 1080,
             scale_factor: 1,
+            transform: wl_output::Transform::Normal,
             wl_output: output,
         };
 
@@ -628,10 +1422,14 @@ impl OutputHandler for WaylandState {
         // so a monitor always has *some* stable name to target.
         if let Some(info_data) = self.output_state.info(&info.wl_output) {
             if let Some(mode) = info_data.modes.iter().find(|m| m.current) {
-                info.width = mode.dimensions.0 as u32;
-                info.height = mode.dimensions.1 as u32;
+                (info.width, info.height) = transformed_output_dimensions(
+                    mode.dimensions.0 as u32,
+                    mode.dimensions.1 as u32,
+                    info_data.transform,
+                );
             }
             info.scale_factor = info_data.scale_factor;
+            info.transform = info_data.transform;
             let resolved = info_data
                 .name
                 .as_deref()
@@ -648,6 +1446,13 @@ impl OutputHandler for WaylandState {
                 }
             }
         }
+
+        let existing_names: Vec<String> = self
+            .outputs
+            .values()
+            .map(|existing| existing.name.clone())
+            .collect();
+        info.name = unique_output_name(&info.name, id, &existing_names);
 
         self.outputs.insert(id, info.clone());
 
@@ -695,10 +1500,21 @@ impl OutputHandler for WaylandState {
         output: wl_output::WlOutput,
     ) {
         let id = output.id().protocol_id();
+        let other_names: Vec<String> = self
+            .outputs
+            .iter()
+            .filter(|(other_id, _)| **other_id != id)
+            .map(|(_, info)| info.name.clone())
+            .collect();
         if let Some(info) = self.outputs.get_mut(&id) {
-            let mut new_width = info.width;
-            let mut new_height = info.height;
+            let old_name = info.name.clone();
+            let (mut new_width, mut new_height) = if transform_swaps_dimensions(info.transform) {
+                (info.height, info.width)
+            } else {
+                (info.width, info.height)
+            };
             let mut new_scale = info.scale_factor;
+            let mut new_transform = info.transform;
 
             if let Some(mode) = self
                 .output_state
@@ -710,6 +1526,7 @@ impl OutputHandler for WaylandState {
             }
             if let Some(info_data) = self.output_state.info(&output) {
                 new_scale = info_data.scale_factor;
+                new_transform = info_data.transform;
                 let resolved = info_data
                     .name
                     .as_deref()
@@ -741,26 +1558,58 @@ impl OutputHandler for WaylandState {
                 }
             }
 
+            (new_width, new_height) =
+                transformed_output_dimensions(new_width, new_height, new_transform);
+
+            info.name = unique_output_name(&info.name, id, &other_names);
+            let renamed = info.name != old_name;
+            let lifecycle_active = self
+                .output_lifecycles
+                .get(&id)
+                .map(|lifecycle| lifecycle.active.clone());
+            if renamed {
+                if let Some(lifecycle) = self.output_lifecycles.get_mut(&id) {
+                    lifecycle.name = info.name.clone();
+                }
+                tracing::info!("Output {id}: rekeying '{old_name}' as '{}'", info.name);
+            }
+
             let changed = new_width != info.width
                 || new_height != info.height
-                || new_scale != info.scale_factor;
+                || new_scale != info.scale_factor
+                || new_transform != info.transform;
 
             info.width = new_width;
             info.height = new_height;
             info.scale_factor = new_scale;
+            info.transform = new_transform;
 
             // reconfigure the wgpu surface when dimensions or scale change.
-            if changed {
+            if changed || renamed {
                 let name = info.name.clone();
                 if let Some(ref hotplug) = self.hotplug {
                     let render_states = hotplug.render_states.clone();
                     tokio::spawn(async move {
-                        let states = render_states.lock().await;
-                        if let Some(rs) = states.get(&name) {
+                        if renamed {
+                            let mut states = render_states.lock().await;
+                            if lifecycle_active
+                                .as_ref()
+                                .is_some_and(|active| !active.load(Ordering::Acquire))
+                            {
+                                return;
+                            }
+                            if let Some(state) = states.remove(&old_name) {
+                                states.insert(name.clone(), state);
+                            }
+                        }
+                        let rs = render_states.lock().await.get(&name).cloned();
+                        if let Some(rs) = rs {
                             let mut lock = rs.lock().await;
-                            lock.width = new_width;
-                            lock.height = new_height;
-                            if let Some(gpu) = lock.gpu.as_ref() {
+                            if changed {
+                                lock.width = new_width;
+                                lock.height = new_height;
+                            }
+                            if changed && let Some(gpu) = lock.gpu.as_ref() {
                                 if let Ok(shared) = lock.renderer.lock()
                                     && let Some(renderer) = shared.as_ref()
                                 {
@@ -783,6 +1632,25 @@ impl OutputHandler for WaylandState {
                                     "Hotplug: reconfigured {name} to {new_width}x{new_height}"
                                 );
                             }
+                            let redraw = if changed && !lock.blanked {
+                                lock.last_wallpaper.clone().zip(lock.current_effect.clone())
+                            } else {
+                                None
+                            };
+                            if redraw.is_some() {
+                                lock.last_wallpaper_source = None;
+                            }
+                            let scaling_mode = lock.scaling_mode;
+                            drop(lock);
+                            if let Some((path, effect)) = redraw
+                                && let Err(error) =
+                                    set_wallpaper_with_retry(&rs, &path, &effect, 0, scaling_mode)
+                                        .await
+                            {
+                                tracing::warn!(
+                                    "failed to redraw {name} after output resize: {error}"
+                                );
+                            }
                         }
                     });
                 }
@@ -800,6 +1668,9 @@ impl OutputHandler for WaylandState {
             tracing::info!("Output disconnected: {} (protocol_id={})", info.name, id);
             self.pending_restores.remove(&id);
             let viewport = self.viewports.remove(&id);
+            let fractional_scale = self.fractional_scales.remove(&id);
+            self.preferred_scales.remove(&id);
+            self.logical_sizes.remove(&id);
             let layer_surface = self
                 .surfaces
                 .iter()
@@ -810,6 +1681,9 @@ impl OutputHandler for WaylandState {
                 // mark inactive first: restore/cleanup tasks check this flag
                 // and give up instead of resurrecting the dead output.
                 lifecycle.active.store(false, Ordering::SeqCst);
+            }
+            if let Some(fractional_scale) = fractional_scale {
+                fractional_scale.destroy();
             }
             // remove the render state from the shared map and stop playback.
             if let (Some(hotplug), Some(lifecycle)) = (&self.hotplug, lifecycle) {
@@ -865,39 +1739,56 @@ smithay_client_toolkit::delegate_dispatch2!(WaylandState);
 
 /// wakes paced live-playback loops when a new commit bumps the generation.
 struct LivePacer {
-    lock: std::sync::Mutex<()>,
+    revision: std::sync::Mutex<u64>,
     cond: std::sync::Condvar,
 }
 
 impl LivePacer {
     fn new() -> Self {
         Self {
-            lock: std::sync::Mutex::new(()),
+            revision: std::sync::Mutex::new(0),
             cond: std::sync::Condvar::new(),
         }
     }
 
+    fn revision(&self) -> u64 {
+        *self
+            .revision
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn notify(&self) {
-        let _guard = self.lock.lock().unwrap();
+        let mut revision = self
+            .revision
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *revision = revision.wrapping_add(1);
         self.cond.notify_all();
     }
 
     /// blocks until `deadline` or until `notify` is called, whichever comes
-    /// first.
+    /// first. callers with a condition outside this mutex must capture the
+    /// revision before checking that condition and use `wait_until_after`.
     fn wait_until(&self, deadline: std::time::Instant) {
-        let guard = self.lock.lock().unwrap();
+        self.wait_until_after(self.revision(), deadline);
+    }
+
+    fn wait_until_after(&self, observed: u64, deadline: std::time::Instant) {
+        let guard = self
+            .revision
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *guard != observed {
+            return;
+        }
         let now = std::time::Instant::now();
         if deadline <= now {
             return;
         }
-        // a notification is a real scheduling event: it means a newer
-        // wallpaper may have superseded the current player. using
-        // `wait_timeout_while` with an always-true predicate turns every
-        // notify into a spurious wakeup and makes the waiter sleep until its
-        // full deadline anyway (up to 24h for paused gifs). a plain timed
-        // wait returns on notify; the caller then checks the generation and
-        // exits without another decode/upload/present.
-        let _ = self.cond.wait_timeout(guard, deadline - now);
+        let _ = self
+            .cond
+            .wait_timeout_while(guard, deadline - now, |revision| *revision == observed);
     }
 }
 
@@ -915,6 +1806,9 @@ struct RenderState {
     /// detached render task, never by the IPC loop, so a stalled present
     /// cannot freeze the daemon.
     render_lock: std::sync::Arc<std::sync::Mutex<()>>,
+    /// one lazily started worker per output; pending work is bounded to the
+    /// newest wallpaper request.
+    render_worker: std::sync::Mutex<Option<RenderWorker>>,
     /// Bumped on every commit. Live playback checks it each frame and stops
     /// as soon as a new wallpaper supersedes the one it is playing.
     playback_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -1021,6 +1915,12 @@ fn wallpaper_source_id(path: &std::path::Path) -> Option<WallpaperSourceId> {
         size: metadata.len(),
         modified: metadata.modified().ok(),
     })
+}
+
+fn is_unsupported_animated_format(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("apng"))
 }
 
 /// gpu resources for one output. `gpu: None` on `RenderState` is the normal
@@ -1169,6 +2069,9 @@ impl RenderState {
         duration_ms: u32,
         scaling_mode: u32,
     ) -> anyhow::Result<()> {
+        if is_unsupported_animated_format(path) {
+            anyhow::bail!("APNG animation is not supported; convert it to GIF");
+        }
         // setting the already-active source is an idempotent operation. do
         // not decode it, allocate another gpu texture, or enqueue another
         // transition merely because a watcher/ipc client repeated the same
@@ -1194,20 +2097,6 @@ impl RenderState {
             .is_some_and(|extension| {
                 extension.eq_ignore_ascii_case("gif") || extension.eq_ignore_ascii_case("apng")
             });
-        if duration_ms == 0
-            && !is_animated_image
-            && !crate::video::VideoDecoder::is_video_file(path)
-            && self.image_effects_snapshot().is_neutral()
-            && !self.gpu_surface_used
-        {
-            // cancel an older transition before taking the shared-memory
-            // route. otherwise a FIFO-presenting render task can retain the
-            // render lock and its gpu resources while this static request
-            // falls back or waits, inflating settled RSS after a switch.
-            self.playback_gen.fetch_add(1, Ordering::SeqCst);
-            self.pacer.notify();
-            self.video_playback.stop();
-        }
         if duration_ms == 0
             && !is_animated_image
             && !crate::video::VideoDecoder::is_video_file(path)
@@ -1241,6 +2130,7 @@ impl RenderState {
         // update last_wallpaper after successful commit
         self.last_wallpaper = Some(path.to_path_buf());
         self.last_wallpaper_source = wallpaper_source_id(path);
+        self.blanked = false;
         Ok(())
     }
 
@@ -1433,6 +2323,12 @@ impl RenderState {
             .map_err(|e| anyhow::anyhow!(e))?;
         self.shm_surface
             .damage_buffer(0, 0, width as i32, height as i32);
+        // Stop the old animation only after the replacement has decoded and
+        // its buffer is ready to commit. This keeps the current wallpaper
+        // alive when file decoding or buffer preparation fails.
+        self.playback_gen.fetch_add(1, Ordering::SeqCst);
+        self.pacer.notify();
+        self.video_playback.stop();
         self.shm_surface.commit();
         self.shm_buffers[used_slot] = Some(buffer);
         self.shm_width = width;
@@ -1639,10 +2535,8 @@ impl RenderState {
         })
     }
 
-    /// Renders the committed transition on a detached blocking task. The IPC
-    /// path never waits on GPU presents, so a stalled compositor (monitor
-    /// off, suspend) cannot hang the daemon. Transitions are serialized by
-    /// the render lock: a later one simply waits until the earlier drains.
+    /// Queue the latest output render request without blocking IPC. A stalled
+    /// output can hold its single worker, but cannot create a thread per set.
     fn spawn_transition(
         &self,
         commit: CommitData,
@@ -1662,7 +2556,7 @@ impl RenderState {
         let per_output_uniforms = std::sync::Arc::clone(&gpu.per_output_uniforms);
         let gif_paused = self.gif_paused.clone();
         let effect = effect.clone();
-        drop(tokio::task::spawn_blocking(move || {
+        let task: RenderTask = Box::new(move || {
             render_transition(
                 renderer,
                 surface,
@@ -1676,27 +2570,53 @@ impl RenderState {
                 duration_ms,
                 &per_output_uniforms,
             );
-        }));
+        });
+        let result = {
+            let mut worker = self
+                .render_worker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            worker.get_or_insert_with(RenderWorker::new).submit(task)
+        };
+        if let Err(error) = result {
+            self.playback_gen.fetch_add(1, Ordering::AcqRel);
+            self.video_playback.stop();
+            tracing::error!("could not queue wallpaper render: {error}");
+        }
     }
 }
 
-async fn restore_cached_wallpaper(name: &str, render_state: &Arc<Mutex<RenderState>>) {
+async fn restore_cached_wallpaper(
+    name: &str,
+    render_state: &Arc<Mutex<RenderState>>,
+    config: &crate::config::WallpaperConfig,
+) {
     let state_root = wallpaper_state_root();
-    let Some(path) = read_wallpaper_state(&state_root, "last_wallpaper", name) else {
+    let cached = read_wallpaper_state(&state_root, "last_wallpaper", name);
+    let configured = configured_wallpaper_path(config, name);
+    let Some(path) = cached.or_else(|| configured.clone()) else {
         return;
     };
 
     let effect = crate::animation::Effect::Fade(crate::animation::FadeParams::default());
+    let saved_settings = read_wallpaper_settings(&state_root, name);
+    let scaling_mode = saved_settings
+        .map(|settings| settings.scaling_mode)
+        .unwrap_or_else(|| scaling_mode_code(&config.mode));
+    if let Some(settings) = saved_settings {
+        render_state.lock().await.max_fps = settings.max_fps;
+    }
     // Restoring a cached static wallpaper does not need an entrance
     // transition. Avoid decoding/uploading a temporary GPU frame at daemon
     // startup; static images can settle directly through the zero-duration
     // path, while GIF/video inputs still select their dynamic pipeline.
-    if let Err(err) = set_wallpaper_with_retry(render_state, &path, &effect, 0, 0).await {
+    if let Err(err) = set_wallpaper_with_retry(render_state, &path, &effect, 0, scaling_mode).await
+    {
         tracing::warn!("Failed to restore wallpaper for {name} from {path:?}: {err}");
-        let Some(previous) = read_wallpaper_state(&state_root, "previous_wallpaper", name) else {
-            return;
-        };
-        match set_wallpaper_with_retry(render_state, &previous, &effect, 0, 0).await {
+        let fallback = read_wallpaper_state(&state_root, "previous_wallpaper", name)
+            .or(configured.filter(|configured| configured != &path));
+        let Some(previous) = fallback else { return };
+        match set_wallpaper_with_retry(render_state, &previous, &effect, 0, scaling_mode).await {
             Ok(()) => {
                 if let Err(persist_err) =
                     write_wallpaper_state(&state_root, "last_wallpaper", name, &previous)
@@ -1820,7 +2740,25 @@ fn wallpaper_state_root() -> std::path::PathBuf {
 }
 
 fn wallpaper_state_path(root: &std::path::Path, state_dir: &str, name: &str) -> std::path::PathBuf {
-    root.join(state_dir).join(name)
+    root.join(state_dir).join(safe_state_component(name))
+}
+
+fn safe_state_component(name: &str) -> String {
+    if name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        return name.to_string();
+    }
+
+    let mut encoded = String::with_capacity(name.len() * 2);
+    for byte in name.bytes() {
+        use std::fmt::Write as _;
+        let _ = write!(encoded, "{byte:02x}");
+    }
+    encoded
 }
 
 fn read_wallpaper_state(
@@ -1888,6 +2826,48 @@ fn persist_wallpaper(name: &str, wallpaper: &std::path::Path) -> std::io::Result
     // resolve the default root once; persist_wallpaper_at is the testable core.
     let root = wallpaper_state_root();
     persist_wallpaper_at(&root, name, wallpaper)
+}
+
+#[derive(Clone, Copy)]
+struct WallpaperSettings {
+    scaling_mode: u32,
+    max_fps: Option<u32>,
+}
+
+fn read_wallpaper_settings(root: &std::path::Path, name: &str) -> Option<WallpaperSettings> {
+    let value =
+        std::fs::read_to_string(wallpaper_state_path(root, "wallpaper_settings", name)).ok()?;
+    let (scale, fps) = value.trim().split_once(':')?;
+    Some(WallpaperSettings {
+        scaling_mode: scale.parse().ok()?,
+        max_fps: match fps.parse::<u32>().ok()? {
+            0 => None,
+            value if value <= crate::ipc::MAX_VIDEO_FPS => Some(value),
+            _ => return None,
+        },
+    })
+}
+
+fn write_wallpaper_settings(
+    root: &std::path::Path,
+    name: &str,
+    settings: WallpaperSettings,
+) -> std::io::Result<()> {
+    let value = format!(
+        "{}:{}",
+        settings.scaling_mode,
+        settings.max_fps.unwrap_or(0)
+    );
+    write_wallpaper_state(
+        root,
+        "wallpaper_settings",
+        name,
+        std::path::Path::new(&value),
+    )
+}
+
+fn persist_wallpaper_settings(name: &str, settings: WallpaperSettings) -> std::io::Result<()> {
+    write_wallpaper_settings(&wallpaper_state_root(), name, settings)
 }
 
 fn persist_wallpaper_at(
@@ -1984,11 +2964,12 @@ fn render_transition(
                 break;
             }
         };
-        if progress >= 1.0 {
-            break;
-        }
         match status {
-            crate::renderer::FrameStatus::Presented => {}
+            crate::renderer::FrameStatus::Presented => {
+                if transition_frame_complete(progress, status) {
+                    break;
+                }
+            }
             // a stalled compositor parks inside `get_current_texture`; a
             // timeout just means "try the next vsync" without breaking the
             // wall-clock duration. yield briefly so a struggling compositor
@@ -2049,6 +3030,10 @@ fn render_transition(
     // that just stopped, are handed back to the backend before the detached
     // task disappears. this is intentionally outside the frame hot path.
     reclaim_commit_resources(&renderer, commit);
+}
+
+fn transition_frame_complete(progress: f32, status: crate::renderer::FrameStatus) -> bool {
+    progress >= 1.0 && matches!(status, crate::renderer::FrameStatus::Presented)
 }
 
 /// drops the commit's textures/bind groups and makes the gpu finish with them
@@ -2260,6 +3245,9 @@ fn play_live(
             return;
         }
 
+        // Capture the notification revision before reading the pause flag. A
+        // resume or replacement between that read and parking must not vanish.
+        let wake_revision = pacer.revision();
         // check if paused - if so, keep presenting the current frame but don't advance
         if gif_paused.load(Ordering::SeqCst) {
             // the compositor retains the last committed buffer. re-presenting
@@ -2267,7 +3255,10 @@ fn play_live(
             // wakes laptops needlessly. park until resume or a replacement
             // wallpaper notifies the shared pacer.
             let pause_start = std::time::Instant::now();
-            pacer.wait_until(std::time::Instant::now() + std::time::Duration::from_secs(86_400));
+            pacer.wait_until_after(
+                wake_revision,
+                std::time::Instant::now() + std::time::Duration::from_secs(86_400),
+            );
             paused_elapsed += pause_start.elapsed();
             continue;
         }
@@ -2398,6 +3389,18 @@ fn video_present_action(status: crate::renderer::FrameStatus) -> VideoPresentAct
     }
 }
 
+fn video_stall_timeout(fps: Option<f64>) -> std::time::Duration {
+    let seconds = fps
+        .filter(|fps| fps.is_finite() && *fps > 0.0)
+        .map(|fps| (4.0 / fps).clamp(5.0, 60.0))
+        .unwrap_or(5.0);
+    std::time::Duration::from_secs_f64(seconds)
+}
+
+fn video_restart_backoff(attempt: u8) -> std::time::Duration {
+    std::time::Duration::from_secs(1u64 << attempt.min(2))
+}
+
 /// live video playback loop: continuously updates texture with decoded frames.
 fn play_video(
     renderer: &Renderer,
@@ -2428,6 +3431,11 @@ fn play_video(
         .map(|fps| std::time::Duration::from_secs_f64(1.0 / f64::from(fps)));
     let mut last_present: Option<std::time::Instant> = None;
     let mut paused_last_iteration = false;
+    let stall_timeout = video_stall_timeout(video_playback.metadata().map(|metadata| metadata.fps));
+    let mut last_frame_sequence = video_playback.frame_sequence();
+    let mut last_progress = std::time::Instant::now();
+    let mut restart_attempts = 0u8;
+    let mut restart_after = std::time::Instant::now();
     loop {
         // a newer commit superseded us. do NOT touch the shared
         // `video_playback` here: the successor commit already replaced the
@@ -2510,11 +3518,8 @@ fn play_video(
                 last_present = None;
                 paused_last_iteration = false;
             }
-            if video_playback.decoder_state() == Some(crate::video::DecoderState::Failed) {
-                tracing::warn!("video decoder failed, stopping playback");
-                return;
-            }
-            if video_playback.decoder_state() == Some(crate::video::DecoderState::Ended) {
+            let decoder_state = video_playback.decoder_state();
+            if decoder_state == Some(crate::video::DecoderState::Ended) {
                 // non-looping stream finished and drained. park until a
                 // commit (generation bump), seek, or resume notifies the
                 // pacer instead of polling every 2 ms forever.
@@ -2522,9 +3527,50 @@ fn play_video(
                     .wait_until(std::time::Instant::now() + std::time::Duration::from_secs(86_400));
                 continue;
             }
-            let wait = video_playback
-                .time_until_next_frame_in_generation(commit.generation)
-                .unwrap_or(std::time::Duration::from_millis(2));
+            let frame_sequence = video_playback.frame_sequence();
+            if frame_sequence != last_frame_sequence {
+                last_frame_sequence = frame_sequence;
+                last_progress = std::time::Instant::now();
+                restart_attempts = 0;
+            }
+            let stalled = decoder_state == Some(crate::video::DecoderState::Failed)
+                || last_progress.elapsed() >= stall_timeout;
+            if stalled && std::time::Instant::now() >= restart_after {
+                if restart_attempts >= 3 {
+                    tracing::error!(
+                        "video stalled after three decoder restarts; stopping playback"
+                    );
+                    video_playback.stop_generation(commit.generation);
+                    return;
+                }
+                let backoff = video_restart_backoff(restart_attempts);
+                restart_attempts += 1;
+                restart_after = std::time::Instant::now() + backoff;
+                match video_playback.restart_if_generation(commit.generation) {
+                    Ok(true) => {
+                        tracing::warn!(
+                            "video stalled; decoder restarted (attempt {restart_attempts}/3)"
+                        );
+                        last_frame_sequence = video_playback.frame_sequence();
+                        last_progress = std::time::Instant::now();
+                        last_present = None;
+                        continue;
+                    }
+                    Ok(false) => return,
+                    Err(error) => {
+                        tracing::warn!(
+                            "video decoder restart {restart_attempts}/3 failed: {error}"
+                        );
+                    }
+                }
+            }
+            let wait = if decoder_state == Some(crate::video::DecoderState::Failed) {
+                restart_after.saturating_duration_since(std::time::Instant::now())
+            } else {
+                video_playback
+                    .time_until_next_frame_in_generation(commit.generation)
+                    .unwrap_or(std::time::Duration::from_millis(2))
+            };
             if playback_gen.load(Ordering::SeqCst) != commit.generation {
                 return;
             }
@@ -2825,6 +3871,11 @@ impl Daemon {
 
     pub async fn start(self) -> Result<(), DaemonError> {
         tune_allocator();
+        if !self.config.wallpaper.mute {
+            eprintln!(
+                "wallr: warning: wallpaper.mute=false is not supported; video audio stays muted"
+            );
+        }
         let socket_path = crate::config::expand_path(&self.config.daemon.socket)?;
         // reserve the socket before spending seconds on wayland/gpu setup.
         // the advisory lock plus inode-checked guard prevents concurrent
@@ -2867,10 +3918,19 @@ impl Daemon {
         let viewporter = globals
             .bind::<WpViewporter, WaylandState, ()>(&qh, 1..=1, ())
             .ok();
+        let fractional_scale_manager = if viewporter.is_some() {
+            globals
+                .bind::<WpFractionalScaleManagerV1, WaylandState, ()>(&qh, 1..=1, ())
+                .ok()
+        } else {
+            None
+        };
         if viewporter.is_none() {
             tracing::warn!(
-                "wp_viewporter is unavailable; fractional outputs will use integer buffer scaling"
+                "wp_viewporter is unavailable; output scaling will use integer buffer scaling"
             );
+        } else if fractional_scale_manager.is_none() {
+            tracing::debug!("wp_fractional_scale_v1 is unavailable; using integer output scaling");
         }
 
         let mut wayland_state = WaylandState {
@@ -2882,6 +3942,10 @@ impl Daemon {
             surfaces: Vec::new(),
             viewporter,
             viewports: std::collections::HashMap::new(),
+            fractional_scale_manager,
+            fractional_scales: std::collections::HashMap::new(),
+            preferred_scales: std::collections::HashMap::new(),
+            logical_sizes: std::collections::HashMap::new(),
             output_lifecycles: std::collections::HashMap::new(),
             pending_restores: std::collections::HashSet::new(),
             shm_reaper: std::sync::Arc::new(tokio::sync::Notify::new()),
@@ -2940,6 +4004,7 @@ impl Daemon {
                         width: v.width,
                         height: v.height,
                         scale_factor: v.scale_factor,
+                        transform: v.transform,
                         wl_output: v.wl_output.clone(),
                     },
                 )
@@ -3012,6 +4077,9 @@ impl Daemon {
         // without invoking external processes for obsolete wallpapers.
         let theme_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let theme_gen_clone = theme_gen.clone();
+        let theme_jobs = ThemeJobQueue::start(theme_gen.clone()).map_err(|error| {
+            DaemonError::StartError(format!("failed to start theme worker: {error}"))
+        })?;
 
         // graceful shutdown on posix signals: stop video decoding, remove the
         // ipc socket, and exit. the compositor releases the layer-shell
@@ -3051,6 +4119,7 @@ impl Daemon {
         let ipc_socket_path = socket_path.clone();
         let reload_config_path = self.config_path.clone();
         let effects_config_clone = effects_config.clone();
+        let theme_jobs_clone = theme_jobs;
         // one arm per command. handlers may await, but must never block the
         // runtime: long work goes through spawn_blocking or detached tasks.
         socket.spawn(move |cmd| {
@@ -3060,6 +4129,7 @@ impl Daemon {
             let history_file = history_file.clone();
             let effects_config = effects_config_clone.clone();
             let theme_gen = theme_gen_clone.clone();
+            let theme_jobs = theme_jobs_clone.clone();
             let stop_socket = ipc_socket_path.clone();
             let stop_identity = socket_identity;
             let reload_config_path = reload_config_path.clone();
@@ -3143,6 +4213,11 @@ impl Daemon {
                         let max_fps = clamp_max_fps(fresh.daemon.max_fps);
                         let hw_accel =
                             crate::video::HwAccel::from_config(&fresh.video.hw_decode);
+                        if !fresh.wallpaper.mute {
+                            eprintln!(
+                                "wallr: warning: wallpaper.mute=false is not supported; video audio stays muted"
+                            );
+                        }
                         {
                             let mut eng = engine.lock().await;
                             eng.config = fresh.clone();
@@ -3176,9 +4251,18 @@ impl Daemon {
                         for (name, rs) in targets {
                             let redraw = {
                                 let mut state = rs.lock().await;
+                                let inherited_fps = state.max_fps == state.default_max_fps;
                                 state.hw_accel = hw_accel;
                                 state.preload_frames = preload;
-                                state.max_fps = max_fps;
+                                state.default_max_fps = max_fps;
+                                if inherited_fps {
+                                    state.max_fps = max_fps;
+                                }
+                                state.preferred_gpu = fresh.video.preferred_gpu.clone();
+                                state.loop_video = fresh.wallpaper.loop_video;
+                                state
+                                    .video_playback
+                                    .set_loop_video(fresh.wallpaper.loop_video);
                                 if state.current_image_effects == Some(fresh.effects) {
                                     None
                                 } else {
@@ -3261,6 +4345,14 @@ impl Daemon {
                             };
                         }
 
+                        let config = engine.lock().await.config.clone();
+                        if let Err(error) = run_before_hooks(&theme_jobs, &config).await {
+                            return IpcResponse {
+                                success: false,
+                                message: Some(format!("before hook failed: {error}")),
+                            }
+                        }
+
                         let effect = effect.unwrap_or_else(|| {
                             crate::animation::Effect::Fade(crate::animation::FadeParams::default())
                         });
@@ -3305,6 +4397,16 @@ impl Daemon {
                                             "Wallpaper changed on {name}, but state persistence failed: {err}"
                                         );
                                     }
+                                    let settings = {
+                                        let state = rs.lock().await;
+                                        WallpaperSettings {
+                                            scaling_mode: state.scaling_mode,
+                                            max_fps: state.max_fps,
+                                        }
+                                    };
+                                    if let Err(error) = persist_wallpaper_settings(name, settings) {
+                                        tracing::warn!("wallpaper changed on {name}, but settings persistence failed: {error}");
+                                    }
                                     let history_limit = engine.lock().await.config.history.limit;
                                     let history_result = history_file.lock().and_then(|guard| {
                                         let mut history = guard.load();
@@ -3331,44 +4433,18 @@ impl Daemon {
                                 // block the next switch. Rapid A→B→C switches
                                 // supersede queued theme work via the
                                 // generation counter.
-                                let generation =
-                                    theme_gen.fetch_add(1, Ordering::SeqCst) + 1;
                                 let opts = SetOptions {
                                     no_theme,
                                     theme_provider: theme_override,
                                     monitor,
                                 };
-                                let theme_gen_check = theme_gen.clone();
-                                let p_clone = p.clone();
-                                // Never run hooks or theme providers on the
-                                // async runtime: they are synchronous
-                                // subprocess waits that previously froze the
-                                // current-thread daemon for their duration.
-                                let config = {
-                                    let eng = engine.lock().await;
-                                    eng.config.clone()
-                                };
-                                tokio::task::spawn_blocking(move || {
-                                    if theme_gen_check.load(Ordering::SeqCst) != generation {
-                                        return;
-                                    }
-                                    let mut eng = match WallpaperEngine::new(config) {
-                                        Ok(engine) => engine,
-                                        Err(err) => {
-                                            tracing::warn!(
-                                                "Post-render theme setup failed for {p_clone:?}: {err}"
-                                            );
-                                            return;
-                                        }
-                                    };
-                                    if let Err(e) =
-                                        eng.set_wallpaper_blocking(&p_clone, &opts)
-                                    {
-                                        tracing::warn!(
-                                            "Post-render hooks/theme failed for {p_clone:?}: {e}"
-                                        );
-                                    }
-                                });
+                                queue_after_hooks(
+                                    &theme_jobs,
+                                    &theme_gen,
+                                    config,
+                                    p.clone(),
+                                    opts,
+                                );
                                 IpcResponse {
                                     success: true,
                                     message: None,
@@ -3401,9 +4477,14 @@ impl Daemon {
                         } else {
                             "running"
                         };
+                        let status = format!("wallr daemon {state}");
+                        let status = match theme_jobs.last_error() {
+                            Some(error) => format!("{status}\nwarning: {error}"),
+                            None => status,
+                        };
                         IpcResponse {
                             success: true,
-                            message: Some(format!("wallr daemon {}", state)),
+                            message: Some(status),
                         }
                     }
                     IpcCommand::Seek {
@@ -3427,16 +4508,20 @@ impl Daemon {
                         let mut seek_count = 0u32;
                         let mut errors = Vec::new();
                         for (name, rs) in &targets {
-                            let rs_lock = rs.lock().await;
-                            match rs_lock
-                                .video_playback
-                                .seek(std::time::Duration::from_millis(timestamp_ms))
-                            {
-                                Ok(()) => {
+                            let playback = rs.lock().await.video_playback.clone();
+                            let seek = tokio::task::spawn_blocking(move || {
+                                playback.seek(std::time::Duration::from_millis(timestamp_ms))
+                            })
+                            .await;
+                            match seek {
+                                Ok(Ok(())) => {
                                     seek_count += 1;
                                 }
-                                Err(e) => {
-                                    errors.push(format!("{}: {}", name, e));
+                                Ok(Err(error)) => {
+                                    errors.push(format!("{name}: {error}"));
+                                }
+                                Err(error) => {
+                                    errors.push(format!("{name}: seek task failed: {error}"));
                                 }
                             }
                         }
@@ -3784,9 +4869,14 @@ impl Daemon {
                             crate::animation::Effect::Fade(crate::animation::FadeParams::default())
                         });
                         let dur_ms = duration_ms.unwrap_or(500);
-                        let history_limit = engine.lock().await.config.history.limit;
+                        let config = engine.lock().await.config.clone();
+                        let history_limit = config.history.limit;
                         let mut last_err = None;
                         for (name, rs_arc) in &targets {
+                            if let Err(error) = run_before_hooks(&theme_jobs, &config).await {
+                                last_err = Some(format!("restore before-hook failed: {error}"));
+                                break;
+                            }
                             let result = set_wallpaper_with_retry(
                                 rs_arc,
                                 &entry.path,
@@ -3797,6 +4887,11 @@ impl Daemon {
                             .await;
                             match result {
                                 Ok(()) => {
+                                    if paused.load(Ordering::Acquire) {
+                                        let state = rs_arc.lock().await;
+                                        state.video_playback.pause();
+                                        state.gif_paused.store(true, Ordering::Release);
+                                    }
                                     if let Err(err) = persist_wallpaper(name, &entry.path) {
                                         last_err = Some(format!(
                                             "wallpaper restored on {name}, but state persistence failed: {err}"
@@ -3812,6 +4907,17 @@ impl Daemon {
                                             "wallpaper restored on {name}, but history persistence failed: {err}"
                                         ));
                                     }
+                                    queue_after_hooks(
+                                        &theme_jobs,
+                                        &theme_gen,
+                                        config.clone(),
+                                        entry.path.clone(),
+                                        SetOptions {
+                                            no_theme: false,
+                                            theme_provider: None,
+                                            monitor: Some(name.clone()),
+                                        },
+                                    );
                                 }
                                 Err(err) => {
                                     last_err = Some(format!("restore failed on {name}: {err}"));
@@ -3856,37 +4962,59 @@ impl Daemon {
                         let duration = duration_ms.unwrap_or(800).min(crate::ipc::MAX_DURATION_MS);
 
                         for (name, rs) in &targets {
-                            let rs = Arc::clone(rs);
-                            let restore_effect = restore_effect.clone();
-                            let result = tokio::task::spawn_blocking(move || {
-                                let mut lock = rs.blocking_lock();
-                                if !lock.blanked {
-                                    return None;
+                            let (blanked, previous) = {
+                                let state = rs.lock().await;
+                                (state.blanked, state.pre_blank.clone())
+                            };
+                            if !blanked {
+                                continue;
+                            }
+                            let Some((path, scaling_mode)) = previous else {
+                                errors.push(format!("{name}: no previous wallpaper to restore"));
+                                continue;
+                            };
+                            if !path.exists() {
+                                errors.push(format!("{name}: wallpaper path no longer exists"));
+                                continue;
+                            }
+                            let config = engine.lock().await.config.clone();
+                            if let Err(error) = run_before_hooks(&theme_jobs, &config).await {
+                                errors.push(format!("{name}: before hook failed: {error}"));
+                                continue;
+                            }
+                            let pause_after_restore = paused.load(Ordering::Acquire);
+                            match set_wallpaper_with_retry(
+                                rs,
+                                &path,
+                                &restore_effect,
+                                duration,
+                                scaling_mode,
+                            )
+                            .await
+                            {
+                                Ok(()) => {
+                                    restored_count += 1;
+                                    let mut state = rs.lock().await;
+                                    state.blanked = false;
+                                    state.pre_blank = None;
+                                    if pause_after_restore {
+                                        state.video_playback.pause();
+                                        state.gif_paused.store(true, Ordering::Release);
+                                    }
+                                    drop(state);
+                                    queue_after_hooks(
+                                        &theme_jobs,
+                                        &theme_gen,
+                                        config,
+                                        path,
+                                        SetOptions {
+                                            no_theme: false,
+                                            theme_provider: None,
+                                            monitor: Some(name.clone()),
+                                        },
+                                    );
                                 }
-                                let result = match lock.pre_blank.clone() {
-                                    Some((path, scaling_mode)) if path.exists() => lock
-                                        .set_wallpaper(
-                                            &path,
-                                            &restore_effect,
-                                            duration,
-                                            scaling_mode,
-                                        )
-                                        .map_err(|e| format!("restore failed: {e}")),
-                                    Some(_) => Err("wallpaper path no longer exists".to_string()),
-                                    None => Err("no previous wallpaper to restore".to_string()),
-                                };
-                                if result.is_ok() {
-                                    lock.blanked = false;
-                                    lock.pre_blank = None;
-                                }
-                                Some(result)
-                            })
-                            .await;
-                            match result {
-                                Ok(Some(Ok(()))) => restored_count += 1,
-                                Ok(Some(Err(e))) => errors.push(format!("{name}: {e}")),
-                                Ok(None) => {}
-                                Err(e) => errors.push(format!("{name}: restore task failed: {e}")),
+                                Err(error) => errors.push(format!("{name}: restore failed: {error}")),
                             }
                         }
                         if !errors.is_empty() {
@@ -3910,21 +5038,26 @@ impl Daemon {
             }
         });
 
-        tokio::task::spawn_blocking(move || {
-            // the wayland event queue needs a blocking thread; all ipc and
-            // render work happens in tokio tasks alongside it.
-            loop {
-                if let Err(e) = event_queue.blocking_dispatch(&mut wayland_state) {
-                    eprintln!("Wayland dispatch error: {e:?}");
-                    break;
+        let _wayland_dispatch = std::thread::Builder::new()
+            .name("wallr-wayland".into())
+            .spawn(move || {
+                // the wayland event queue needs a blocking thread; all ipc and
+                // render work happens in tokio tasks alongside it.
+                loop {
+                    if let Err(e) = event_queue.blocking_dispatch(&mut wayland_state) {
+                        eprintln!("Wayland dispatch error: {e:?}");
+                        break;
+                    }
                 }
-            }
-            // the compositor connection is dead (e.g. the compositor exited
-            // or killed our layer surface with a protocol error). rendering
-            // can never recover, so exit and let the supervisor restart us.
-            eprintln!("wallr: Wayland connection lost, exiting");
-            std::process::exit(1);
-        });
+                // the compositor connection is dead (e.g. the compositor exited
+                // or killed our layer surface with a protocol error). rendering
+                // can never recover, so exit and let the supervisor restart us.
+                eprintln!("wallr: Wayland connection lost, exiting");
+                std::process::exit(1);
+            })
+            .map_err(|error| {
+                DaemonError::StartError(format!("failed to start Wayland dispatch thread: {error}"))
+            })?;
 
         // park forever: the dispatch thread and ipc tasks keep the daemon
         // alive, this task just holds the runtime open.
@@ -3979,11 +5112,21 @@ impl Daemon {
             1
         };
         layer_surface.wl_surface().set_buffer_scale(scale_factor);
+        layer_surface
+            .wl_surface()
+            .set_buffer_transform(output.transform);
         // initial commit so the compositor sends a configure.
         layer_surface.commit();
         empty_region.destroy();
         if let Some(viewport) = viewport {
             wayland_state.viewports.insert(output_id, viewport);
+        }
+        if let Some(manager) = wayland_state.fractional_scale_manager.as_ref() {
+            let fractional_scale = manager.get_fractional_scale(layer_surface.wl_surface(), qh, ());
+            wayland_state
+                .fractional_scales
+                .insert(output_id, fractional_scale);
+            layer_surface.wl_surface().set_buffer_scale(1);
         }
 
         // mode.dimensions already returns physical pixels; do not multiply by scale.
@@ -4003,6 +5146,7 @@ impl Daemon {
             display_ptr: SendDisplayPtr(display_ptr),
             raw_surface: SendDisplayPtr(raw_surface),
             render_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            render_worker: std::sync::Mutex::new(None),
             playback_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             pacer: std::sync::Arc::new(LivePacer::new()),
             current_bind: None,
@@ -4087,10 +5231,20 @@ fn create_render_state_for_output_sync(
         1
     };
     layer_surface.wl_surface().set_buffer_scale(scale_factor);
+    layer_surface
+        .wl_surface()
+        .set_buffer_transform(output.transform);
     layer_surface.commit();
     empty_region.destroy();
     if let Some(viewport) = viewport {
         wayland_state.viewports.insert(output_id, viewport);
+    }
+    if let Some(manager) = wayland_state.fractional_scale_manager.as_ref() {
+        let fractional_scale = manager.get_fractional_scale(layer_surface.wl_surface(), qh, ());
+        wayland_state
+            .fractional_scales
+            .insert(output_id, fractional_scale);
+        layer_surface.wl_surface().set_buffer_scale(1);
     }
 
     // mode.dimensions already returns physical pixels; do not multiply by scale.
@@ -4107,6 +5261,7 @@ fn create_render_state_for_output_sync(
         display_ptr: SendDisplayPtr(display_ptr),
         raw_surface: SendDisplayPtr(raw_surface),
         render_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+        render_worker: std::sync::Mutex::new(None),
         playback_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         pacer: std::sync::Arc::new(LivePacer::new()),
         current_bind: None,

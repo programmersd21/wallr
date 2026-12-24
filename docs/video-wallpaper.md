@@ -15,6 +15,9 @@ hardware acceleration is reported as active only after wallr receives a
 hardware-decoded frame. `wallr ipc info` shows the decoder state. nvidia
 decoding requires a working nvidia driver; vaapi requires a supported device
 and driver. software decoding remains available but can use more cpu.
+Repeated hardware-frame transfer failures trigger a software decoder restart.
+If visible playback stops advancing, wallr retries the decoder up to three
+times with bounded backoff, then logs an error and stops that playback.
 
 the decoder queues a bounded number of frames, capped at three frames and
 256 mib of decoded frame data per decoder. playback can hold one additional
@@ -35,6 +38,10 @@ wallr set video.mp4 --fps 30
 
 the supported range is 1 to 240 fps. this caps presentation work; it does not
 change the media's encoded frame rate.
+
+The watchdog and restart behavior is implemented in the daemon, but recovery
+under prolonged system load and on hardware-decoding systems still needs
+runtime validation.
 
 ## theme generation
 
@@ -69,6 +76,9 @@ playback controls apply to all outputs.
 wallr validates frame dimensions and memory before allocating. actual resolution
 limits depend on available memory and gpu limits. hardware decoding does not
 remove the need to transfer or render frames in all driver configurations.
+Fractional output scaling uses the compositor's preferred scale when both
+`wp_fractional_scale_v1` and `wp_viewporter` are available; otherwise Wallr
+uses integer output scaling.
 
 if video does not play, first test a still image and run `wallr ipc info`.
 for hardware issues, try `video.hw_decode: software`. source builds need the

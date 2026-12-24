@@ -247,6 +247,35 @@ pub struct DecoderInfo {
 type SeekAck = (u64, Option<VideoError>);
 type SeekRequest = (Duration, u64, std::sync::mpsc::Sender<SeekAck>);
 
+fn wait_for_seek_ack(
+    receiver: std::sync::mpsc::Receiver<SeekAck>,
+    timestamp: Duration,
+    epoch: u64,
+    current_epoch: &AtomicU64,
+    timeout: Duration,
+) -> VideoResult<()> {
+    match receiver.recv_timeout(timeout) {
+        Ok((ack_epoch, None)) if ack_epoch == epoch => Ok(()),
+        Ok((ack_epoch, Some(error))) if ack_epoch == epoch => Err(error),
+        Ok(_) => Err(VideoError::SeekFailed(
+            timestamp,
+            anyhow::anyhow!("stale seek acknowledgement"),
+        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(VideoError::ChannelDisconnected)
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            let _ = current_epoch.compare_exchange(
+                epoch,
+                epoch.wrapping_add(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            Err(VideoError::SeekTimeout(timestamp))
+        }
+    }
+}
+
 enum DecoderControl {
     Seek(SeekRequest),
     SetLoopVideo(bool),
@@ -273,6 +302,13 @@ pub struct VideoDecoder {
 /// maximum total bytes retained by a decoder's frame queue. this bounds
 /// memory use even when only a few very large frames are queued.
 pub(crate) const MAX_VIDEO_FRAME_QUEUE_BYTES: usize = 256 * 1024 * 1024;
+const SEEK_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+const HW_TRANSFER_FAILURE_LIMIT: u8 = 3;
+
+fn record_hw_transfer_failure(consecutive: &mut u8) -> bool {
+    *consecutive = consecutive.saturating_add(1);
+    *consecutive >= HW_TRANSFER_FAILURE_LIMIT
+}
 
 pub(crate) fn queued_video_frame_bytes(queue: &std::collections::VecDeque<VideoFrame>) -> usize {
     queue
@@ -370,6 +406,7 @@ impl VideoDecoder {
         let pause_requested = Arc::new(AtomicBool::new(false));
         let pause_requested_clone = pause_requested.clone();
         let seek_epoch = Arc::new(AtomicU64::new(0));
+        let seek_epoch_clone = seek_epoch.clone();
         let hw_in_use = Arc::new(AtomicU8::new(0));
         let hw_in_use_clone = hw_in_use.clone();
         let decoder_state = Arc::new(AtomicU8::new(DecoderState::Initializing.code()));
@@ -393,6 +430,7 @@ impl VideoDecoder {
                     control_rx,
                     stop_flag_clone,
                     pause_requested_clone,
+                    seek_epoch_clone,
                     hw_in_use_clone.clone(),
                     decoder_state_clone.clone(),
                     fallback_clone,
@@ -576,7 +614,7 @@ impl VideoDecoder {
 
     /// try to build a decoder with a hardware device context attached.
     fn try_hw_decoder(
-        stream: &ffmpeg::format::stream::Stream,
+        parameters: &ffmpeg::codec::Parameters,
         hw_accel: HwAccel,
     ) -> Option<(ffmpeg::codec::decoder::Video, HwAccel)> {
         // RAII: the guard unrefs the device context on every early return
@@ -584,9 +622,9 @@ impl VideoDecoder {
         let (device_ctx, _) = Self::init_hw_device(hw_accel)?;
 
         let mut context =
-            ffmpeg::codec::context::Context::from_parameters(stream.parameters()).ok()?;
+            ffmpeg::codec::context::Context::from_parameters(parameters.clone()).ok()?;
 
-        let codec = hardware_decoder(stream.parameters().id(), hw_accel)?;
+        let codec = hardware_decoder(parameters.id(), hw_accel)?;
 
         // SAFETY: the raw pointer is a valid ffmpeg allocation whose
         // ownership transfers to the codec context here; the codec context
@@ -624,7 +662,7 @@ impl VideoDecoder {
     /// - explicit backend (vaapi, nvdec, videotoolbox): try that backend, then software
     /// - software: use the software decoder only (no hardware attempts)
     fn build_decoder(
-        stream: &ffmpeg::format::stream::Stream,
+        parameters: &ffmpeg::codec::Parameters,
         hw_accel: HwAccel,
     ) -> VideoResult<(ffmpeg::codec::decoder::Video, HwAccel, DecoderState)> {
         let mut hardware_attempted = false;
@@ -639,7 +677,7 @@ impl VideoDecoder {
                 for backend in HwAccel::auto_hardware_order() {
                     tried += 1;
                     hardware_attempted = true;
-                    if let Some(result) = Self::try_hw_decoder(stream, backend) {
+                    if let Some(result) = Self::try_hw_decoder(parameters, backend) {
                         return Ok((result.0, result.1, DecoderState::HardwareNegotiating));
                     }
                 }
@@ -656,7 +694,7 @@ impl VideoDecoder {
             specific => {
                 // try the requested hardware backend first
                 hardware_attempted = true;
-                if let Some(result) = Self::try_hw_decoder(stream, specific) {
+                if let Some(result) = Self::try_hw_decoder(parameters, specific) {
                     return Ok((result.0, result.1, DecoderState::HardwareNegotiating));
                 }
                 // fall back to software
@@ -669,7 +707,7 @@ impl VideoDecoder {
 
         // software fallback. an unavailable software decoder (unsupported
         // codec) is a normal error, not a reason to panic the decode thread.
-        let decoder = ffmpeg::codec::context::Context::from_parameters(stream.parameters())
+        let decoder = ffmpeg::codec::context::Context::from_parameters(parameters.clone())
             .and_then(|ctx| ctx.decoder().video())
             .map_err(|e| VideoError::UnsupportedCodec(e.to_string()))?;
         let state = software_decoder_state(hardware_attempted);
@@ -690,6 +728,7 @@ impl VideoDecoder {
         control_rx: Receiver<DecoderControl>,
         stop_flag: Arc<AtomicBool>,
         pause_requested: Arc<AtomicBool>,
+        seek_epoch: Arc<AtomicU64>,
         hw_in_use: Arc<AtomicU8>,
         decoder_state: Arc<AtomicU8>,
         fallback_occurred: Arc<AtomicBool>,
@@ -706,34 +745,42 @@ impl VideoDecoder {
             .best(ffmpeg::media::Type::Video)
             .ok_or_else(|| VideoError::NoVideoStream(path.clone()))?;
 
-        let video_stream_index = stream.index();
-        let time_base = stream.time_base();
-        // first pts of the stream, in seconds, used to normalize edit lists
-        // that start before zero. none when the container doesn't say.
-        let stream_start = {
+        let (
+            video_stream_index,
+            stream_parameters,
+            time_base,
+            stream_start,
+            known_duration,
+            nominal_interval,
+        ) = {
+            let time_base = stream.time_base();
             let start = stream.start_time();
-            if start != i64::MIN && time_base.numerator() > 0 && time_base.denominator() > 0 {
-                let seconds =
-                    start as f64 * time_base.numerator() as f64 / time_base.denominator() as f64;
-                seconds.is_finite().then_some(seconds)
-            } else {
-                None
-            }
-        };
-
-        let known_duration = container_duration(&stream, ictx.duration());
-        // nominal frame interval for deriving a loop length when the
-        // container publishes no duration (30 fps guess, as elsewhere).
-        let nominal_interval = {
+            let stream_start =
+                if start != i64::MIN && time_base.numerator() > 0 && time_base.denominator() > 0 {
+                    let seconds = start as f64 * time_base.numerator() as f64
+                        / time_base.denominator() as f64;
+                    seconds.is_finite().then_some(seconds)
+                } else {
+                    None
+                };
             let rate = stream.avg_frame_rate();
-            if rate.numerator() > 0 && rate.denominator() > 0 {
+            let nominal_interval = if rate.numerator() > 0 && rate.denominator() > 0 {
                 Duration::from_secs_f64(f64::from(rate.denominator()) / f64::from(rate.numerator()))
             } else {
                 Duration::from_millis(33)
-            }
+            };
+            (
+                stream.index(),
+                stream.parameters().clone(),
+                time_base,
+                stream_start,
+                container_duration(&stream, ictx.duration()),
+                nominal_interval,
+            )
         };
 
-        let (mut decoder, used_hw, initial_state) = Self::build_decoder(&stream, hw_accel)?;
+        let (mut decoder, mut used_hw, initial_state) =
+            Self::build_decoder(&stream_parameters, hw_accel)?;
         tracing::info!("Decoder in use: {}", used_hw.name());
         decoder_state.store(initial_state.code(), Ordering::Release);
         fallback_occurred.store(
@@ -755,6 +802,7 @@ impl VideoDecoder {
         let mut last_output_pts = None;
         let mut last_good_position = Duration::ZERO;
         let mut hardware_frame_seen = false;
+        let mut hw_transfer_failures = 0;
         let mut decoded_frame = ffmpeg::frame::Video::empty();
         let mut sw_frame = ffmpeg::frame::Video::empty();
         let mut converted_frame = ffmpeg::frame::Video::empty();
@@ -790,11 +838,30 @@ impl VideoDecoder {
             if let Some((ts, epoch, ack)) = pending_seek.take() {
                 // a seek owns the timeline: a held packet and EOF-flush
                 // state belong to the old position.
+                if seek_epoch.load(Ordering::Acquire) != epoch {
+                    let _ = ack.send((
+                        epoch,
+                        Some(VideoError::SeekFailed(
+                            ts,
+                            anyhow::anyhow!("seek was superseded before execution"),
+                        )),
+                    ));
+                    continue;
+                }
                 held_packet = None;
                 flushing_eof = false;
                 ended = false;
                 match Self::apply_seek(&mut ictx, &mut decoder, ts) {
                     Ok(()) => {
+                        if seek_epoch.load(Ordering::Acquire) != epoch {
+                            if Self::apply_seek(&mut ictx, &mut decoder, last_good_position)
+                                .is_err()
+                            {
+                                decoder_state.store(DecoderState::Failed.code(), Ordering::Release);
+                                break 'outer;
+                            }
+                            continue;
+                        }
                         last_good_position = ts;
                         last_output_pts = None;
                         loop_offset = Duration::ZERO;
@@ -829,16 +896,18 @@ impl VideoDecoder {
                 }
             }
 
-            if paused {
-                // nap instead of spinning; pause is checked again next round.
-                thread::sleep(Duration::from_millis(10));
-                continue;
-            }
-
             if ended {
                 // non-looping stream finished and drained. park until a
                 // seek (handled above) or stop arrives.
-                thread::sleep(Duration::from_millis(50));
+                if !wait_for_ended_control(&control_rx, &mut pending_seek, &mut loop_video) {
+                    break 'outer;
+                }
+                continue;
+            }
+
+            if paused {
+                // nap instead of spinning; pause is checked again next round.
+                thread::sleep(Duration::from_millis(10));
                 continue;
             }
 
@@ -987,8 +1056,53 @@ impl VideoDecoder {
                         };
                         if ret < 0 {
                             tracing::warn!("hwframe transfer failed: {ret}");
+                            if record_hw_transfer_failure(&mut hw_transfer_failures) {
+                                match Self::build_decoder(&stream_parameters, HwAccel::Software) {
+                                    Ok((software, _, _)) => {
+                                        tracing::warn!(
+                                            "hardware frame transfer failed repeatedly; continuing with software decoding"
+                                        );
+                                        let mut software = software;
+                                        if let Err(error) = Self::apply_seek(
+                                            &mut ictx,
+                                            &mut software,
+                                            last_good_position,
+                                        ) {
+                                            decoder_state.store(
+                                                DecoderState::Failed.code(),
+                                                Ordering::Release,
+                                            );
+                                            return Err(error);
+                                        }
+                                        decoder = software;
+                                        used_hw = HwAccel::Software;
+                                        fallback_occurred.store(true, Ordering::Release);
+                                        hw_in_use
+                                            .store(HwAccel::Software.code(), Ordering::Release);
+                                        decoder_state.store(
+                                            DecoderState::SoftwareFallback.code(),
+                                            Ordering::Release,
+                                        );
+                                        scaler = None;
+                                        scaler_src = None;
+                                        pts_base = last_good_position;
+                                        last_output_pts = None;
+                                        frame_index = 0;
+                                        if let Ok(mut queue) = frame_queue.lock() {
+                                            queue.clear();
+                                        }
+                                        hw_transfer_failures = 0;
+                                    }
+                                    Err(error) => {
+                                        decoder_state
+                                            .store(DecoderState::Failed.code(), Ordering::Release);
+                                        return Err(error);
+                                    }
+                                }
+                            }
                             continue;
                         }
+                        hw_transfer_failures = 0;
                         hardware_frame_seen = true;
                         hw_in_use.store(used_hw.code(), Ordering::Release);
                         decoder_state
@@ -1198,19 +1312,7 @@ impl VideoDecoder {
         self.control_tx
             .send(DecoderControl::Seek((timestamp, epoch, ack_tx)))
             .map_err(|_| VideoError::ChannelDisconnected)?;
-        // wait for the decoder to finish or reject this exact request. a
-        // caller-side timeout would allow the request to execute later and
-        // move playback to an abandoned position, so completion is awaited.
-        // the epoch check catches an ack that belongs to an older seek.
-        match ack_rx.recv() {
-            Ok((ack_epoch, None)) if ack_epoch == epoch => Ok(()),
-            Ok((ack_epoch, Some(err))) if ack_epoch == epoch => Err(err),
-            Ok(_) => Err(VideoError::SeekFailed(
-                timestamp,
-                anyhow::anyhow!("stale seek acknowledgement"),
-            )),
-            Err(std::sync::mpsc::RecvError) => Err(VideoError::ChannelDisconnected),
-        }
+        wait_for_seek_ack(ack_rx, timestamp, epoch, &self.seek_epoch, SEEK_ACK_TIMEOUT)
     }
 
     /// throws away everything queued. used right after a seek, when the
@@ -1843,15 +1945,71 @@ impl Drop for VideoDecoder {
         // signal, then join: the thread must be gone before the shared state
         // it writes into is dropped.
         self.stop_flag.store(true, Ordering::Relaxed);
+        let _ = self.control_tx.send(DecoderControl::SetLoopVideo(false));
         if let Some(thread) = self.decode_thread.take() {
-            let _ = thread.join();
+            join_decoder_thread(thread, Duration::from_secs(2));
         }
     }
+}
+
+fn join_decoder_thread(thread: thread::JoinHandle<()>, timeout: Duration) {
+    let deadline = std::time::Instant::now() + timeout;
+    while !thread.is_finished() && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    if thread.is_finished() {
+        if thread.join().is_err() {
+            tracing::warn!("video decoder thread panicked during shutdown");
+        }
+    } else {
+        tracing::warn!("video decoder did not stop within {timeout:?}; detaching it");
+    }
+}
+
+fn wait_for_ended_control(
+    control_rx: &Receiver<DecoderControl>,
+    pending_seek: &mut Option<SeekRequest>,
+    loop_video: &mut bool,
+) -> bool {
+    match control_rx.recv() {
+        Ok(DecoderControl::Seek(request)) => *pending_seek = Some(request),
+        Ok(DecoderControl::SetLoopVideo(enabled)) => *loop_video = enabled,
+        Err(_) => return false,
+    }
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seek_ack_timeout_invalidates_the_late_request() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let epoch = AtomicU64::new(7);
+        let result = wait_for_seek_ack(
+            receiver,
+            Duration::from_secs(2),
+            7,
+            &epoch,
+            Duration::from_millis(1),
+        );
+        drop(sender);
+
+        assert!(matches!(result, Err(VideoError::SeekTimeout(_))));
+        assert_eq!(epoch.load(Ordering::Acquire), 8);
+    }
+
+    #[test]
+    fn hardware_transfer_fallback_requires_consecutive_failures() {
+        let mut failures = 0;
+        assert!(!record_hw_transfer_failure(&mut failures));
+        assert!(!record_hw_transfer_failure(&mut failures));
+        assert!(record_hw_transfer_failure(&mut failures));
+        failures = 0;
+        assert!(!record_hw_transfer_failure(&mut failures));
+    }
 
     #[test]
     fn output_fps_cap_skips_expensive_frame_preparation() {
@@ -2201,6 +2359,20 @@ mod tests {
         assert!(count >= 19, "expected ~20 frames before Ended, got {count}");
     }
 
+    #[test]
+    fn ended_decoder_wait_wakes_for_control_without_polling() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let worker = std::thread::spawn(move || {
+            let mut pending_seek = None;
+            let mut loop_video = false;
+            wait_for_ended_control(&rx, &mut pending_seek, &mut loop_video);
+            loop_video
+        });
+
+        tx.send(DecoderControl::SetLoopVideo(true)).unwrap();
+        assert!(worker.join().unwrap());
+    }
+
     fn make_bframe_video() -> Option<(tempfile::TempDir, std::path::PathBuf)> {
         let temp = tempfile::tempdir().ok()?;
         let path = temp.path().join("bframe-test.mp4");
@@ -2309,6 +2481,16 @@ mod tests {
         );
         assert_eq!(software_decoder_state(true), DecoderState::SoftwareFallback);
         assert_eq!(software_decoder_state(false), DecoderState::SoftwareActive);
+    }
+
+    #[test]
+    fn decoder_shutdown_wait_is_bounded() {
+        let thread = thread::spawn(|| thread::sleep(Duration::from_millis(200)));
+        let start = std::time::Instant::now();
+
+        join_decoder_thread(thread, Duration::from_millis(20));
+
+        assert!(start.elapsed() < Duration::from_millis(150));
     }
 
     #[test]

@@ -54,14 +54,25 @@ effects:
 ```
 
 `wallpaper.mode` accepts `fill`, `fit`, `stretch`, `center`, or `tile`.
+`fill` covers and crops, `fit` preserves the full image with black margins,
+and `center` displays at native pixel size, cropping oversized images. `stretch`
+matches the output dimensions.
 `wallpaper.monitors` contains entries with a required `name` and optional
-`file`. theme providers are `none`, `matugen`, `wallust`, and `pywal`.
+`file`. On startup, a saved wallpaper takes priority; otherwise Wallr uses the
+matching monitor file, then `wallpaper.default`. `wallpaper.mute` remains
+accepted for compatibility. Setting it to `false` prints a warning because
+video audio is not supported and stays muted. Theme providers are `none`,
+`matugen`, `wallust`, and `pywal`.
 
 `daemon.max_fps` accepts 1 through 240; `null` or `0` disables the cap.
 `video.hw_decode` accepts `auto`, `nvdec`, `vaapi`, or `software`.
 `video.preferred_gpu` accepts `auto`, `integrated`, `discrete`, or an adapter
 name. `video.preload_frames` is limited to 1 through 3 during playback.
 `history.limit` sets the maximum entries saved per monitor.
+
+`hooks.before` runs before a requested wallpaper is applied. If it fails,
+Wallr reports the error and leaves the current wallpaper in place. After-hooks,
+theme generation, and reload commands run after a successful apply.
 
 the `effects` values are validated when the config loads and applied to image,
 gif, and video output. non-neutral effects use the gpu shader path, including

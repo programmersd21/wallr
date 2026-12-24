@@ -42,3 +42,12 @@ playback. hardware results require a matching device and driver.
 keep results with the host, compositor, gpu, driver, display layout, media,
 and software versions. measurements from different machines are not directly
 comparable. one run does not establish a universal winner.
+
+# endurance check
+
+run `scripts/soak.sh --media FILE` to cycle media through the local daemon and
+record rss, cpu ticks, thread count, open file descriptors, and per-output
+playback details. supply multiple `--media` arguments to switch between files.
+the default run lasts 24 hours; `--duration` and `--interval` can shorten a
+local check. the script requires a running wayland daemon and does not create
+virtual outputs, so multi-output checks need compositor-provided outputs.

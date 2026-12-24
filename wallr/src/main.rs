@@ -14,6 +14,7 @@ use wallr_core::wallpaper::{DiagnosticStatus, WallpaperEngine};
 /// detection or staging, so an endless pipe must not grow memory without
 /// limit.
 const MAX_STDIN_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_STDIN_CACHE_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// looks up a dot-separated key ("daemon.socket") in the yaml tree.
 fn config_value<'a>(value: &'a serde_yaml::Value, key: &str) -> Option<&'a serde_yaml::Value> {
@@ -44,6 +45,77 @@ fn set_config_value(
     }
     current[last] = replacement;
     Ok(())
+}
+
+fn config_yaml_for_set(
+    path: &std::path::Path,
+    fallback: &WallrConfig,
+) -> anyhow::Result<(serde_yaml::Value, Option<std::path::PathBuf>)> {
+    if !path.exists() {
+        return Ok((serde_yaml::to_value(fallback)?, None));
+    }
+
+    match config::load_config(Some(path)) {
+        Ok(existing) => Ok((serde_yaml::to_value(existing)?, None)),
+        Err(error) => {
+            let file_name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("config");
+            let backup = (0u32..)
+                .map(|attempt| {
+                    path.with_file_name(format!(
+                        ".{file_name}.broken-{}-{attempt}",
+                        std::process::id()
+                    ))
+                })
+                .find(|candidate| !candidate.exists())
+                .ok_or_else(|| anyhow::anyhow!("could not choose a config backup path"))?;
+            std::fs::copy(path, &backup)?;
+            eprintln!(
+                "{} invalid config backed up to {} ({error})",
+                "warning:".yellow(),
+                backup.display()
+            );
+            Ok((serde_yaml::to_value(fallback)?, Some(backup)))
+        }
+    }
+}
+
+fn write_config_atomic(path: &std::path::Path, contents: &str) -> anyhow::Result<()> {
+    use std::io::Write as _;
+
+    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| anyhow::anyhow!("config path has no file name"))?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let temporary = parent.join(format!(".{file_name}.{}.{}.tmp", std::process::id(), nonce));
+    let permissions = std::fs::metadata(path)
+        .ok()
+        .map(|metadata| metadata.permissions());
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(contents.as_bytes())?;
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions)?;
+        }
+        file.sync_all()?;
+        std::fs::rename(&temporary, path)?;
+        std::fs::File::open(parent)?.sync_all()?;
+        Ok::<_, anyhow::Error>(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
 }
 
 // unwraps a daemon response into a Result: success is Ok, everything else is
@@ -130,15 +202,17 @@ fn detect_image_extension(bytes: &[u8]) -> &'static str {
     }
 }
 
-// writes stdin bytes to a private temp file and returns its path. the name is
-// pid + nanos + attempt, opened with create_new so concurrent wallr processes
-// can never share (or clobber) one file. the caller deletes it after the ipc
-// round trip.
+// Stdin wallpapers need a durable path because wallpaper state and history
+// may refer to them after this CLI process exits.
 fn stage_stdin(bytes: &[u8], extension: &str) -> anyhow::Result<std::path::PathBuf> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
 
-    let directory = std::env::temp_dir();
+    let directory = dirs::cache_dir()
+        .ok_or_else(|| anyhow::anyhow!("could not find the user cache directory"))?
+        .join("wallr")
+        .join("stdin");
+    std::fs::create_dir_all(&directory)?;
     let mut attempt = 0u32;
     loop {
         let path = directory.join(format!(
@@ -160,6 +234,8 @@ fn stage_stdin(bytes: &[u8], extension: &str) -> anyhow::Result<std::path::PathB
             Ok(mut file) => {
                 file.write_all(bytes)?;
                 file.flush()?;
+                drop(file);
+                prune_stdin_cache(&directory, &path, MAX_STDIN_CACHE_BYTES)?;
                 return Ok(path);
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -168,6 +244,45 @@ fn stage_stdin(bytes: &[u8], extension: &str) -> anyhow::Result<std::path::PathB
             Err(err) => return Err(err.into()),
         }
     }
+}
+
+fn prune_stdin_cache(
+    directory: &std::path::Path,
+    newest: &std::path::Path,
+    max_bytes: u64,
+) -> std::io::Result<()> {
+    let mut files = Vec::new();
+    let mut total = 0u64;
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file()
+            || !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("wallr-stdin-")
+        {
+            continue;
+        }
+        let metadata = entry.metadata()?;
+        let size = metadata.len();
+        total = total.saturating_add(size);
+        if entry.path() != newest {
+            files.push((
+                metadata.modified().unwrap_or(std::time::UNIX_EPOCH),
+                entry.path(),
+                size,
+            ));
+        }
+    }
+    files.sort_by_key(|(modified, _, _)| *modified);
+    for (_, path, size) in files {
+        if total <= max_bytes {
+            break;
+        }
+        std::fs::remove_file(path)?;
+        total = total.saturating_sub(size);
+    }
+    Ok(())
 }
 
 // builds the command for the sibling wallr-daemon binary (same directory as
@@ -286,16 +401,14 @@ async fn async_main(cli: WallrCli) -> Result<()> {
         // config file. Keep that one command lenient, but report a missing
         // explicit file to every other command instead of silently using
         // defaults with the wrong socket/paths.
-        Err(err)
-            if config_path.is_some()
-                && matches!(
-                    &cli.command,
-                    Commands::Config {
-                        subcommand: ConfigCommands::Set { .. }
-                    }
-                ) =>
+        Err(_err)
+            if matches!(
+                &cli.command,
+                Commands::Config {
+                    subcommand: ConfigCommands::Set { .. }
+                }
+            ) =>
         {
-            let _ = err;
             WallrConfig::default()
         }
         Err(err) => return Err(err.into()),
@@ -351,7 +464,7 @@ async fn async_main(cli: WallrCli) -> Result<()> {
             // a `-` path reads image bytes from stdin (like `awww img -`),
             // staging them in a private temp file: downstream code paths key
             // gif/static decoding off the file extension.
-            let (path, staged) = if path.as_os_str() == "-" {
+            let path = if path.as_os_str() == "-" {
                 use std::io::Read;
                 let mut bytes = Vec::new();
                 std::io::stdin()
@@ -364,9 +477,9 @@ async fn async_main(cli: WallrCli) -> Result<()> {
                     MAX_STDIN_BYTES / (1024 * 1024)
                 );
                 let ext = detect_image_extension(&bytes);
-                (stage_stdin(&bytes, ext)?, true)
+                stage_stdin(&bytes, ext)?
             } else {
-                (path, false)
+                path
             };
             // the daemon wants an absolute path; one that can't be
             // canonicalized (already deleted?) is sent as-is and will fail
@@ -386,11 +499,6 @@ async fn async_main(cli: WallrCli) -> Result<()> {
                 },
             )
             .await;
-            if staged {
-                // the ipc call above has finished, so the daemon is done
-                // reading it.
-                let _ = std::fs::remove_file(&path);
-            }
             ensure_response(response?)?;
             println!("{} {}", "✓".green().bold(), "wallpaper applied".green());
         }
@@ -439,20 +547,13 @@ async fn async_main(cli: WallrCli) -> Result<()> {
                 // the full default config first - so the new file is complete,
                 // not just the one key.
                 let path = cli.config.clone().unwrap_or_else(config::config_path);
-                let mut yaml: serde_yaml::Value = if path.exists() {
-                    serde_yaml::from_str(&std::fs::read_to_string(&path)?)?
-                } else {
-                    serde_yaml::to_value(&config)?
-                };
+                let (mut yaml, _) = config_yaml_for_set(&path, &config)?;
                 // try to parse the value as yaml (numbers, bools), fall back
                 // to a plain string.
                 let replacement: serde_yaml::Value =
                     serde_yaml::from_str(&value).unwrap_or(serde_yaml::Value::String(value));
                 set_config_value(&mut yaml, &key, replacement)?;
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::write(&path, serde_yaml::to_string(&yaml)?)?;
+                write_config_atomic(&path, &serde_yaml::to_string(&yaml)?)?;
                 println!("{} {}", "updated".green(), path.display());
             }
         },
@@ -693,7 +794,10 @@ async fn async_main(cli: WallrCli) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{detect_image_extension, set_config_value};
+    use super::{
+        WallrConfig, config_value, config_yaml_for_set, detect_image_extension, prune_stdin_cache,
+        set_config_value, write_config_atomic,
+    };
 
     #[test]
     fn detects_stdin_formats_from_magic() {
@@ -707,9 +811,75 @@ mod tests {
     }
 
     #[test]
+    fn stdin_cache_is_bounded_and_keeps_the_newest_wallpaper() {
+        let directory = std::env::temp_dir().join(format!(
+            "wallr-stdin-cache-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let older = directory.join("wallr-stdin-old.png");
+        let middle = directory.join("wallr-stdin-middle.png");
+        let newest = directory.join("wallr-stdin-new.png");
+        std::fs::write(&older, b"12345").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::fs::write(&middle, b"12345").unwrap();
+        std::fs::write(&newest, b"12345").unwrap();
+
+        prune_stdin_cache(&directory, &newest, 10).unwrap();
+
+        assert!(newest.exists());
+        let total = std::fs::read_dir(&directory)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.metadata().unwrap().len())
+            .sum::<u64>();
+        assert!(total <= 10);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn config_set_rejects_unknown_final_keys() {
         let mut value = serde_yaml::from_str("wallpaper:\n  mode: fill\n").unwrap();
         assert!(set_config_value(&mut value, "wallpaper.nope", serde_yaml::Value::Null).is_err());
         assert!(set_config_value(&mut value, "wallpaper.mode", serde_yaml::Value::Null).is_ok());
+    }
+
+    #[test]
+    fn config_set_can_repair_a_broken_file_and_preserves_backup() {
+        let directory = std::env::temp_dir().join(format!(
+            "wallr-config-repair-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("config.yaml");
+        let broken = "wallpaper: [broken";
+        std::fs::write(&path, broken).unwrap();
+
+        let (mut yaml, backup) = config_yaml_for_set(&path, &WallrConfig::default()).unwrap();
+
+        let backup = backup.expect("broken config should be backed up");
+        assert_eq!(std::fs::read_to_string(backup).unwrap(), broken);
+        set_config_value(
+            &mut yaml,
+            "wallpaper.mode",
+            serde_yaml::Value::String("fit".into()),
+        )
+        .unwrap();
+        write_config_atomic(&path, &serde_yaml::to_string(&yaml).unwrap()).unwrap();
+        let repaired: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            config_value(&repaired, "wallpaper.mode"),
+            Some(&serde_yaml::Value::String("fit".into()))
+        );
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

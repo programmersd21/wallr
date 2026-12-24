@@ -1736,6 +1736,7 @@ dependencies = [
  "anyhow",
  "clap",
  "colored",
+ "dirs",
  "tokio",
  "tracing",
  "tracing-subscriber",

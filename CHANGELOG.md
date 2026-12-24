@@ -2,18 +2,45 @@
 
 ## [0.10.0] - 2026-12-24
 
-### added
+### changed
 
-- bumped to **0.10.0**; added watchdog stall detector and bounded replacement queue.
-- fixed missing-PTS fallback persistence across loop wraps (`decoder.rs:1361`).
-- EOF now calls `send_eof()` and drains delayed frames before exiting the decoder thread.
-- pause no longer discards an already-pulled packet; held packets survive resume cycles.
-- hardware-transfer errors are logged and retried once instead of being skipped forever.
-- drop join timeout prevents unbounded freezes when a decode thread stalls in FFmpeg.
-- fractional scale buffer updates on width/height change; theme cache pruning by content hash.
-- APNG classified as non-animated and excluded from fast path/upload.
-- single-word reload entry now reloads target process (SIGUSR2 fix).
-- CI updated to check version **0.10.0**, include headless compositor smoke test, and filter `flake.nix`/`flake.lock`.
+- video scheduling uses a monotonic timeline and represents unknown duration without inventing a one-hour duration.
+- decoder loop timestamps remain continuous; EOF drains delayed frames, and pause preserves an already-read packet.
+- decoder scaler resources are rebuilt when frame dimensions or pixel format change.
+- hardware device contexts use RAII ownership.
+- GIF playback no longer loses a resume or replacement notification while entering its paused wait.
+- GIF frames beyond the cache budget and opaque fast-path frames now remain uploadable.
+- ended non-looping video decoders now park until control input instead of polling.
+- setting a wallpaper after blanking clears the output's blank state.
+- center scaling now uses native pixels, and fit/center margins render black.
+- output resize now reapplies the active wallpaper at the new dimensions.
+- failed static image preparation no longer stops the current animated wallpaper.
+- APNG files now report that animated APNG playback is unsupported.
+- `wallr config set` can repair malformed configuration while preserving a backup.
+- implicit reload signals are limited to Waybar; other targets require an explicit command.
+- timed-out hook and theme commands start in an isolated process group for cleanup.
+- explicit reload command failures are returned instead of being silently discarded.
+- transition completion retries a timed-out final frame until it is presented.
+- restore and history restore preserve the daemon-wide pause state for video and GIF playback.
+- config reload updates active video loop policy and the default FPS while preserving explicit FPS overrides; changing an initialized GPU still requires restart.
+- duplicate output names are disambiguated, and output renames rekey daemon state.
+- stdin wallpapers use a durable, size-bounded cache so history and restore keep working after the client exits.
+- startup applies `wallpaper.monitors` and `wallpaper.default` when no saved wallpaper exists; unsupported audio unmute requests are reported.
+- theme jobs use a dedicated worker with a single replaceable pending request.
+- render and live-playback loops run outside Tokio's bounded blocking pool.
+- decoder teardown now waits up to two seconds before detaching a stalled FFmpeg worker.
+- repeated hardware-frame transfer failures reopen playback with software decoding and update the reported active backend.
+- visible video playback detects prolonged frame stalls and retries decoder startup with bounded backoff before reporting failure.
+- output transform changes update buffer orientation and dimensions; integer scale changes resize and redraw the active wallpaper.
+- fractional output scaling uses the compositor's preferred scale with `wp_fractional_scale_v1` and `wp_viewporter`, when available.
+- transition rendering uses one replaceable task per output instead of spawning an unbounded thread for each update.
+- Wayland event dispatch runs on an owned OS thread, outside Tokio's blocking pool.
+- `scripts/soak.sh` cycles media and records process resource counts and per-output playback state.
+- `wallr ipc status` reports the latest post-apply hook or theme failure for the current wallpaper.
+- seek acknowledgements have a five-second bound and stale timed-out seeks are rolled back.
+- `hooks.before` now runs before wallpaper rendering, and a failed hook aborts the change.
+- restore and history restore now run the same hooks and theme pipeline as wallpaper changes.
+- output scaling mode and video FPS cap are restored after daemon restart.
 
 ## [0.9.0] - 2026-12-22
 

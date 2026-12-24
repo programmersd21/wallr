@@ -60,6 +60,9 @@ pub enum VideoError {
     #[error("failed to seek to timestamp {0:?}")]
     SeekFailed(std::time::Duration, #[source] anyhow::Error),
 
+    #[error("seek to timestamp {0:?} timed out")]
+    SeekTimeout(std::time::Duration),
+
     #[error("GPU adapter not found: {0}")]
     AdapterNotFound(String),
 

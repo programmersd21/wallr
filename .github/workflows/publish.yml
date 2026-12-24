@@ -1,10 +1,10 @@
-name: Publish crates
+name: Publish to crates.io
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Workspace version to publish'
+        description: Workspace version to publish
         required: true
         default: '0.10.0'
         type: string
@@ -16,17 +16,28 @@ concurrency:
   group: wallr-crates-publish
   cancel-in-progress: false
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   publish:
+    name: Publish workspace crates
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Cache cargo registry and build artifacts
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
         uses: Swatinem/rust-cache@v2.9.3
         with:
           shared-key: crates-publish
-      - name: Install build dependencies
+
+      - name: Install system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -44,34 +55,170 @@ jobs:
             libswscale-dev \
             pkg-config \
             curl
-      - name: Verify requested version
+
+      - name: Validate workspace version
         env:
           REQUESTED_VERSION: ${{ inputs.version }}
         run: |
-          set -euo pipefail
-          version=$(cargo metadata --no-deps --format-version 1 | jq -re '.packages[] | select(.name=="wallr") | .version')
-          test "$version" = "$REQUESTED_VERSION"
-      - name: Publish workspace crates
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+
+          requested = os.environ["REQUESTED_VERSION"]
+
+          if not re.fullmatch(
+              r"0|[1-9]\d*",
+              requested.split(".")[0],
+          ) or not re.fullmatch(
+              r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?",
+              requested,
+          ):
+              raise SystemExit(f"Invalid semantic version: {requested}")
+
+          metadata = json.loads(
+              subprocess.check_output(
+                  ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+                  text=True,
+              )
+          )
+
+          packages = {
+              package["name"]: package["version"]
+              for package in metadata["packages"]
+          }
+
+          required = ("wallr-common", "wallr-core", "wallr")
+
+          for crate in required:
+              if crate not in packages:
+                  raise SystemExit(f"Missing workspace crate: {crate}")
+
+              if packages[crate] != requested:
+                  raise SystemExit(
+                      f"{crate} has version {packages[crate]}, "
+                      f"expected {requested}"
+                  )
+
+          print(f"All workspace crates match {requested}")
+          PY
+
+      - name: Verify registry token
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          test -n "$CARGO_REGISTRY_TOKEN" || {
+            echo "CARGO_REGISTRY_TOKEN is not configured" >&2
+            exit 1
+          }
+
+      - name: Publish crates
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
           REQUESTED_VERSION: ${{ inputs.version }}
+        shell: bash
         run: |
           set -euo pipefail
-          test -n "$CARGO_REGISTRY_TOKEN" || { echo "CARGO_REGISTRY_TOKEN is empty" >&2; exit 1; }
+
+          index_path() {
+            local crate="${1,,}"
+            local length="${#crate}"
+
+            case "$length" in
+              1) echo "1/$crate" ;;
+              2) echo "2/$crate" ;;
+              3) echo "3/${crate:0:1}/$crate" ;;
+              *) echo "${crate:0:2}/${crate:2:2}/$crate" ;;
+            esac
+          }
+
+          index_has_version() {
+            local crate="$1"
+            local path
+            local index_file
+            local status
+
+            path="$(index_path "$crate")"
+            index_file="$(mktemp)"
+
+            status="$(curl -sS \
+              -o "$index_file" \
+              -w '%{http_code}' \
+              "https://index.crates.io/$path")" || {
+                rm -f "$index_file"
+                return 1
+              }
+
+            case "$status" in
+              200)
+                REQUESTED_VERSION="$REQUESTED_VERSION" \
+                  python3 - "$index_file" <<'PY'
+          import json
+          import os
+          import sys
+
+          requested = os.environ["REQUESTED_VERSION"]
+
+          with open(sys.argv[1]) as file:
+              for line in file:
+                  if json.loads(line)["vers"] == requested:
+                      sys.exit(0)
+
+          sys.exit(1)
+          PY
+                local result=$?
+                rm -f "$index_file"
+                return "$result"
+                ;;
+              404)
+                rm -f "$index_file"
+                return 1
+                ;;
+              *)
+                rm -f "$index_file"
+                echo "Unexpected crates.io index response: HTTP $status" >&2
+                return 2
+                ;;
+            esac
+          }
+
+          wait_for_index() {
+            local crate="$1"
+
+            for attempt in $(seq 1 60); do
+              if index_has_version "$crate"; then
+                echo "$crate $REQUESTED_VERSION is available on crates.io"
+                return 0
+              fi
+
+              echo "Waiting for $crate to appear in the crates.io index ($attempt/60)"
+              sleep 10
+            done
+
+            echo "Timed out waiting for $crate on crates.io" >&2
+            return 1
+          }
 
           publish_if_missing() {
             local crate="$1"
-            local index_path="wa/ll/${crate}"
-            local index
-            index="$(curl --silent --show-error --fail "https://index.crates.io/${index_path}")"
-            if grep -Fq "\"vers\":\"${REQUESTED_VERSION}\"" <<<"$index"; then
-                echo "$crate ${REQUESTED_VERSION} is already published; skipping"
-            else
-                cargo publish -p "$crate" --locked
-                sleep 30
+
+            if index_has_version "$crate"; then
+              echo "$crate $REQUESTED_VERSION is already published; skipping"
+              return 0
             fi
+
+            echo "Packaging $crate $REQUESTED_VERSION"
+            cargo publish --dry-run -p "$crate" --locked
+
+            echo "Publishing $crate $REQUESTED_VERSION"
+            cargo publish -p "$crate" --locked
+
+            wait_for_index "$crate"
           }
 
           publish_if_missing wallr-common
           publish_if_missing wallr-core
           publish_if_missing wallr
+
+          echo "All workspace crates are published."

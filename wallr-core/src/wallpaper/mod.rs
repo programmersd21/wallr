@@ -165,14 +165,28 @@ impl WallpaperEngine {
         path: &Path,
         options: &SetOptions,
     ) -> Result<(), WallpaperError> {
+        self.run_before_hooks_blocking()?;
+        self.set_wallpaper_after_apply_blocking(path, options)
+    }
+
+    pub fn run_before_hooks_blocking(&self) -> Result<(), WallpaperError> {
+        if let Err(error) = theme::run_hooks(&self.config.hooks.before) {
+            let _ = theme::run_hooks(&self.config.hooks.error);
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    /// runs the pipeline that follows a successful render. daemon callers
+    /// that already ran before-hooks use this entry point to preserve order.
+    pub fn set_wallpaper_after_apply_blocking(
+        &mut self,
+        path: &Path,
+        options: &SetOptions,
+    ) -> Result<(), WallpaperError> {
         info!("Setting wallpaper to: {:?}", path);
 
         let result = (|| {
-            // order matters: before-hooks fire before we even check the file
-            // exists, and the first `?` stops everything after it - so reload
-            // and after-hooks only run on success, error hooks (below) on
-            // failure.
-            theme::run_hooks(&self.config.hooks.before)?;
             self.validate_wallpaper_file(path)?;
             if !options.no_theme {
                 let provider = options
@@ -257,6 +271,38 @@ mod tests {
             monitor: None,
         };
         assert!(engine.set_wallpaper_blocking(&path, &options).is_ok());
+    }
+
+    #[test]
+    fn before_hook_runs_before_apply_and_post_apply_does_not_repeat_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let wallpaper = temp.path().join("wall.png");
+        let marker = temp.path().join("before-ran");
+        std::fs::write(&wallpaper, b"wallpaper").unwrap();
+        let mut config = WallrConfig::default();
+        config.hooks.before = vec![format!("printf ran > '{}'", marker.display())];
+        let mut engine = WallpaperEngine::new(config).unwrap();
+        let options = SetOptions {
+            no_theme: true,
+            theme_provider: None,
+            monitor: None,
+        };
+
+        engine.run_before_hooks_blocking().unwrap();
+        assert!(marker.exists());
+        std::fs::remove_file(&marker).unwrap();
+        engine
+            .set_wallpaper_after_apply_blocking(&wallpaper, &options)
+            .unwrap();
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn failed_before_hook_returns_an_error() {
+        let mut config = WallrConfig::default();
+        config.hooks.before = vec!["exit 7".into()];
+        let engine = WallpaperEngine::new(config).unwrap();
+        assert!(engine.run_before_hooks_blocking().is_err());
     }
 
     #[test]

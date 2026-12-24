@@ -1,7 +1,7 @@
 use crate::video::{
     DecoderInfo, FrameScheduler, HwAccel, VideoDecoder, VideoError, VideoFrame, VideoMetadata,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -13,6 +13,8 @@ pub struct VideoPlayback {
     decoder: Mutex<Option<VideoDecoder>>,
     scheduler: Mutex<Option<FrameScheduler>>,
     pending_frame: Mutex<Option<VideoFrame>>,
+    source: Mutex<Option<PlaybackSource>>,
+    frame_sequence: AtomicU64,
     /// identifies the current playback. async tasks capture it and bail when it
     /// changes, so a slow decoder from an old wallpaper can't stomp the new one.
     generation: AtomicU64,
@@ -24,6 +26,16 @@ pub struct PreparedVideoPlayback {
     decoder: VideoDecoder,
     metadata: VideoMetadata,
     first_frame: Option<VideoFrame>,
+    source: PlaybackSource,
+}
+
+#[derive(Clone)]
+struct PlaybackSource {
+    path: PathBuf,
+    hw_accel: HwAccel,
+    preload_frames: usize,
+    loop_video: bool,
+    max_fps: Option<u32>,
 }
 
 impl PreparedVideoPlayback {
@@ -37,8 +49,9 @@ impl PreparedVideoPlayback {
         self.first_frame.take()
     }
 
-    pub fn set_max_output_fps(&self, fps: Option<u32>) {
+    pub fn set_max_output_fps(&mut self, fps: Option<u32>) {
         self.decoder.set_max_output_fps(fps);
+        self.source.max_fps = fps;
     }
 }
 
@@ -48,6 +61,8 @@ impl VideoPlayback {
             decoder: Mutex::new(None),
             scheduler: Mutex::new(None),
             pending_frame: Mutex::new(None),
+            source: Mutex::new(None),
+            frame_sequence: AtomicU64::new(0),
             // u64::MAX = "no playback", so no real generation ever matches it.
             generation: AtomicU64::new(u64::MAX),
         }
@@ -115,6 +130,13 @@ impl VideoPlayback {
             decoder,
             metadata,
             first_frame,
+            source: PlaybackSource {
+                path: path.to_path_buf(),
+                hw_accel,
+                preload_frames,
+                loop_video,
+                max_fps: None,
+            },
         })
     }
 
@@ -126,13 +148,17 @@ impl VideoPlayback {
             decoder,
             metadata,
             first_frame,
+            source,
         } = prepared;
         let scheduler = FrameScheduler::new(metadata.duration);
         self.stop();
         self.generation.store(generation, Ordering::Release);
         *self.lock_decoder() = Some(decoder);
         *self.lock_scheduler() = Some(scheduler);
+        self.frame_sequence
+            .store(u64::from(first_frame.is_some()), Ordering::Release);
         *self.lock_pending() = first_frame;
+        *self.lock_source() = Some(source);
         tracing::info!(
             "Video started: {}x{} @ {:.2} fps, {:?}",
             metadata.width,
@@ -148,6 +174,7 @@ impl VideoPlayback {
         *self.lock_decoder() = None;
         *self.lock_scheduler() = None;
         *self.lock_pending() = None;
+        *self.lock_source() = None;
     }
 
     /// stops playback only when `generation` is still active.
@@ -165,6 +192,7 @@ impl VideoPlayback {
         *decoder = None;
         *scheduler = None;
         *pending = None;
+        *self.lock_source() = None;
     }
 
     pub fn pause(&self) {
@@ -184,6 +212,15 @@ impl VideoPlayback {
         }
         if let Some(d) = self.lock_decoder().as_ref() {
             d.resume();
+        }
+    }
+
+    pub fn set_loop_video(&self, enabled: bool) {
+        if let Some(decoder) = self.lock_decoder().as_ref() {
+            decoder.set_loop_video(enabled);
+        }
+        if let Some(source) = self.lock_source().as_mut() {
+            source.loop_video = enabled;
         }
     }
 
@@ -236,7 +273,77 @@ impl VideoPlayback {
             return None;
         };
 
-        take_due_frame(scheduler, &mut pending, || decoder.next_frame())
+        let frame = take_due_frame(scheduler, &mut pending, || decoder.next_frame());
+        if frame.is_some() {
+            self.frame_sequence.fetch_add(1, Ordering::Relaxed);
+        }
+        frame
+    }
+
+    pub fn frame_sequence(&self) -> u64 {
+        self.frame_sequence.load(Ordering::Acquire)
+    }
+
+    pub fn restart_if_generation(
+        &self,
+        generation: u64,
+    ) -> Result<bool, crate::video::error::VideoError> {
+        if self.generation.load(Ordering::Acquire) != generation {
+            return Ok(false);
+        }
+        let source = self.lock_source().clone().ok_or_else(|| {
+            VideoError::DecodeFailed(anyhow::anyhow!("no video source to restart"))
+        })?;
+        let was_paused = self.is_paused();
+        let position = self.position().unwrap_or(Duration::ZERO);
+        let mut decoder = VideoDecoder::with_preload(
+            &source.path,
+            source.hw_accel,
+            source.preload_frames,
+            source.loop_video,
+        )?;
+        decoder.set_max_output_fps(source.max_fps);
+        if !position.is_zero() {
+            decoder.seek(position)?;
+            decoder.drain();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let first_frame = loop {
+            if let Some(frame) = decoder.next_frame() {
+                break frame;
+            }
+            if decoder.decoder_state() == crate::video::DecoderState::Failed
+                || Instant::now() >= deadline
+            {
+                return Err(VideoError::DecodeFailed(anyhow::anyhow!(
+                    "decoder restart did not produce a frame"
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        if was_paused {
+            decoder.pause();
+        }
+        let metadata = decoder.metadata().clone();
+        let mut replacement_scheduler = FrameScheduler::new(metadata.duration);
+        if !position.is_zero() {
+            replacement_scheduler.seek(position)?;
+        }
+        if was_paused {
+            replacement_scheduler.pause();
+        }
+
+        let mut current_decoder = self.lock_decoder();
+        let mut scheduler = self.lock_scheduler();
+        let mut pending = self.lock_pending();
+        if self.generation.load(Ordering::Acquire) != generation {
+            return Ok(false);
+        }
+        *current_decoder = Some(decoder);
+        *scheduler = Some(replacement_scheduler);
+        *pending = Some(first_frame);
+        self.frame_sequence.fetch_add(1, Ordering::Release);
+        Ok(true)
     }
 
     /// polls for the first frame, same 5ms nap as `prepare`.
@@ -328,6 +435,10 @@ impl VideoPlayback {
     fn lock_pending(&self) -> std::sync::MutexGuard<'_, Option<VideoFrame>> {
         self.pending_frame.lock().unwrap_or_else(|p| p.into_inner())
     }
+
+    fn lock_source(&self) -> std::sync::MutexGuard<'_, Option<PlaybackSource>> {
+        self.source.lock().unwrap_or_else(|p| p.into_inner())
+    }
 }
 
 /// picks the frame to hand to the renderer: the newest one that's due, while
@@ -406,6 +517,53 @@ mod tests {
     fn seek_without_active_video_returns_error() {
         let playback = VideoPlayback::new();
         assert!(playback.seek(Duration::from_secs(1)).is_err());
+    }
+
+    #[test]
+    fn stalled_decoder_restart_keeps_current_generation() {
+        let Ok(directory) = tempfile::tempdir() else {
+            return;
+        };
+        let path = directory.path().join("restart-test.mp4");
+        let Ok(status) = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=1:size=64x64:rate=10",
+                "-c:v",
+                "mpeg4",
+                "-y",
+            ])
+            .arg(&path)
+            .status()
+        else {
+            return;
+        };
+        if !status.success() {
+            return;
+        }
+
+        let prepared = VideoPlayback::prepare(
+            &path,
+            HwAccel::Software,
+            2,
+            true,
+            Duration::from_secs(2),
+            |_| Ok(()),
+        )
+        .unwrap();
+        let playback = VideoPlayback::new();
+        playback.commit(prepared, 12);
+        playback.seek(Duration::from_millis(400)).unwrap();
+
+        assert!(playback.restart_if_generation(12).unwrap());
+        assert!(!playback.restart_if_generation(11).unwrap());
+        assert!(playback.decoder_state().is_some());
+        assert!(playback.position().unwrap_or_default() >= Duration::from_millis(400));
     }
 
     #[test]

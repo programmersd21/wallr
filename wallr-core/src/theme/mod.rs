@@ -28,6 +28,12 @@ pub enum ThemeError {
     NonZeroExit(i32, String),
     #[error("command timed out after {0:?}: {1}")]
     Timeout(Duration, String),
+    #[error(
+        "reload target '{0}' is not approved for implicit SIGUSR2; configure an explicit command"
+    )]
+    UnsupportedReloadTarget(String),
+    #[error("reload command exited with code {0}: {1}")]
+    ReloadCommandFailed(i32, String),
 }
 
 /// runs the configured provider on the wallpaper. a disabled matugen or the
@@ -360,7 +366,7 @@ fn run_matugen(image_path: &Path, config: &MatugenConfig) -> Result<(), ThemeErr
         cmd.arg(arg);
     }
 
-    let mut child = cmd.spawn().map_err(ThemeError::SpawnError)?;
+    let mut child = spawn_isolated(&mut cmd).map_err(ThemeError::SpawnError)?;
 
     if config.wait {
         let status = wait_with_timeout(&mut child, THEME_TIMEOUT, "matugen")?;
@@ -386,7 +392,7 @@ fn run_wallust(image_path: &Path) -> Result<(), ThemeError> {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
-    let mut child = cmd.spawn().map_err(ThemeError::SpawnError)?;
+    let mut child = spawn_isolated(&mut cmd).map_err(ThemeError::SpawnError)?;
     let status = wait_with_timeout(&mut child, THEME_TIMEOUT, "wallust")?;
     if !status.success() {
         return Err(ThemeError::NonZeroExit(
@@ -405,7 +411,7 @@ fn run_pywal(image_path: &Path) -> Result<(), ThemeError> {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
-    let mut child = cmd.spawn().map_err(ThemeError::SpawnError)?;
+    let mut child = spawn_isolated(&mut cmd).map_err(ThemeError::SpawnError)?;
     let status = wait_with_timeout(&mut child, THEME_TIMEOUT, "pywal")?;
     if !status.success() {
         return Err(ThemeError::NonZeroExit(
@@ -462,7 +468,7 @@ pub fn run_hooks(hooks: &[String]) -> Result<(), ThemeError> {
     for hook in hooks {
         let mut command = Command::new("sh");
         command.arg("-c").arg(hook);
-        let mut child = command.spawn().map_err(ThemeError::SpawnError)?;
+        let mut child = spawn_isolated(&mut command).map_err(ThemeError::SpawnError)?;
         let status = wait_with_timeout(&mut child, HOOK_TIMEOUT, hook)?;
 
         if !status.success() {
@@ -475,26 +481,41 @@ pub fn run_hooks(hooks: &[String]) -> Result<(), ThemeError> {
     Ok(())
 }
 
-/// runs reload commands, via shell or pkill quietly (swallows failure if app isn't running).
+fn reload_signal_target(command: &str) -> Option<&'static str> {
+    match command {
+        "waybar" => Some("waybar"),
+        _ => None,
+    }
+}
+
+/// runs explicit shell commands or approved reload signals.
 pub fn run_reload_list(commands: &[String]) -> Result<(), ThemeError> {
     for cmd in commands {
-        // a bare word is treated as a process name and gets SIGUSR2 (the
-        // usual "reload your config" signal); anything with a space is run
-        // through sh.
-        let mut command = if cmd.contains(' ') {
+        let signal_target = reload_signal_target(cmd);
+        let mut command = if cmd.chars().any(char::is_whitespace) {
             let mut command = Command::new("sh");
             command.arg("-c").arg(cmd);
             command
-        } else {
+        } else if let Some(target) = signal_target {
             let mut command = Command::new("pkill");
-            command.arg("-SIGUSR2").arg(cmd);
+            command.arg("-SIGUSR2").arg("-x").arg(target);
             command
+        } else {
+            return Err(ThemeError::UnsupportedReloadTarget(cmd.clone()));
         };
         command.stdout(Stdio::null()).stderr(Stdio::null());
-        // reload is best-effort: an app that isn't running is not an error,
-        // so the result is dropped on purpose.
-        if let Ok(mut child) = command.spawn() {
-            let _ = wait_with_timeout(&mut child, RELOAD_TIMEOUT, cmd);
+        let mut child = spawn_isolated(&mut command).map_err(ThemeError::SpawnError)?;
+        let status = wait_with_timeout(&mut child, RELOAD_TIMEOUT, cmd)?;
+        if !status.success() {
+            // pkill uses exit 1 when no Waybar process is running; that is a
+            // normal no-op for optional theme reloads.
+            if signal_target.is_some() && status.code() == Some(1) {
+                continue;
+            }
+            return Err(ThemeError::ReloadCommandFailed(
+                status.code().unwrap_or(-1),
+                cmd.clone(),
+            ));
         }
     }
     Ok(())
@@ -506,16 +527,6 @@ fn wait_with_timeout(
     label: &str,
 ) -> Result<ExitStatus, ThemeError> {
     let started = Instant::now();
-    // put the child in its own process group so descendants (sh -c, matugen's
-    // subprocesses, etc.) are terminated alongside it on timeout instead of
-    // orphaning into the daemon's session.
-    #[cfg(unix)]
-    {
-        // put in own process group (best effort)
-        unsafe {
-            libc::setpgid(child.id() as i32, child.id() as i32);
-        }
-    }
     // poll rather than wait: wait() would block forever on a hung child, and
     // the whole point here is the deadline.
     loop {
@@ -538,6 +549,15 @@ fn wait_with_timeout(
             Err(err) => return Err(ThemeError::SpawnError(err)),
         }
     }
+}
+
+fn spawn_isolated(command: &mut Command) -> std::io::Result<Child> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+    command.spawn()
 }
 
 fn reap_with_timeout(child: &mut Child, timeout: Duration) {
@@ -573,6 +593,18 @@ mod tests {
     fn test_run_hooks_empty() {
         let res = run_hooks(&[]);
         assert!(res.is_ok());
+    }
+
+    #[test]
+    fn implicit_reload_signal_is_limited_to_waybar() {
+        assert_eq!(reload_signal_target("waybar"), Some("waybar"));
+        assert_eq!(reload_signal_target("my-wallpaper-daemon"), None);
+    }
+
+    #[test]
+    fn explicit_reload_command_failures_are_returned() {
+        let error = run_reload_list(&["exit 7".into()]).unwrap_err();
+        assert!(matches!(error, ThemeError::ReloadCommandFailed(7, _)));
     }
 
     #[test]
@@ -625,7 +657,9 @@ mod tests {
     fn hung_commands_are_killed_and_reported() {
         // a 5s sleeper with a 50ms timeout must come back fast with a
         // Timeout, not block for five seconds.
-        let mut child = Command::new("sh").arg("-c").arg("sleep 5").spawn().unwrap();
+        let mut command = Command::new("sh");
+        command.arg("-c").arg("sleep 5");
+        let mut child = spawn_isolated(&mut command).unwrap();
         let started = Instant::now();
         let result = wait_with_timeout(&mut child, Duration::from_millis(50), "test");
         assert!(matches!(result, Err(ThemeError::Timeout(..))));
