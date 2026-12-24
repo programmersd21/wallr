@@ -734,7 +734,9 @@ impl VideoDecoder {
         );
 
         let mut scaler: Option<ffmpeg::software::scaling::Context> = None;
-        let mut scaler_src: Option<ffmpeg::format::Pixel> = None;
+        // (format, width, height): a mid-stream size change with the same
+        // pixel format must also rebuild the scaler (#14).
+        let mut scaler_src: Option<(ffmpeg::format::Pixel, u32, u32)> = None;
 
         // local decode-thread state. the atomics above are the only things
         // shared with the outside world.
@@ -1532,12 +1534,21 @@ fn copy_packed_rows(
 /// converts decoded frames to NV12, avoiding a full-resolution cpu RGB
 /// conversion and reducing queued/uploaded frame bytes versus RGBA. the gpu
 /// does the actual YUV -> RGB in `nv12_to_rgb.wgsl`.
+fn scaler_needs_rebuild(
+    current: Option<(ffmpeg::format::Pixel, u32, u32)>,
+    src_format: ffmpeg::format::Pixel,
+    width: u32,
+    height: u32,
+) -> bool {
+    current != Some((src_format, width, height))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn convert_frame(
     src_frame: &ffmpeg::frame::Video,
     decoded_frame: &ffmpeg::frame::Video,
     scaler: &mut Option<ffmpeg::software::scaling::Context>,
-    scaler_src: &mut Option<ffmpeg::format::Pixel>,
+    scaler_src: &mut Option<(ffmpeg::format::Pixel, u32, u32)>,
     converted_frame: &mut ffmpeg::frame::Video,
     width: u32,
     height: u32,
@@ -1562,9 +1573,10 @@ fn convert_frame(
         })
     } else {
         let src_format = src_frame.format();
-        // rebuild the scaler only when the source format changes - it's not
-        // cheap to construct.
-        if *scaler_src != Some(src_format) {
+        // rebuild the scaler when the source format *or size* changes - it's
+        // not cheap to construct, but reusing a scaler built for other
+        // dimensions fails every conversion after a mid-stream resize.
+        if scaler_needs_rebuild(*scaler_src, src_format, width, height) {
             *scaler = Some(
                 ffmpeg::software::scaling::context::Context::get(
                     src_format,
@@ -1577,12 +1589,19 @@ fn convert_frame(
                 )
                 .map_err(|e| VideoError::FormatConversionFailed(e.into()))?,
             );
-            *scaler_src = Some(src_format);
+            *scaler_src = Some((src_format, width, height));
+            // the destination frame still carries the previous size/format;
+            // swscale rejects it with "Output changed" until it reallocates.
+            *converted_frame = ffmpeg::frame::Video::empty();
         }
 
         scaler
             .as_mut()
-            .expect("scaler initialized above")
+            .ok_or_else(|| {
+                VideoError::FormatConversionFailed(anyhow::anyhow!(
+                    "scaler not initialized after rebuild"
+                ))
+            })?
             .run(src_frame, converted_frame)
             .map_err(|e| VideoError::FormatConversionFailed(e.into()))?;
         let color_space = match decoded_frame.color_space() {
@@ -1814,6 +1833,76 @@ mod tests {
             "frame pts {:?} was not near the beginning",
             frame.pts
         );
+    }
+
+    #[test]
+    fn mid_stream_size_change_produces_frames_at_the_new_size() {
+        // regression test for the stale-scaler bug: the scaler was keyed on
+        // pixel format only, so after a mid-stream resolution change every
+        // frame failed conversion and was silently dropped. concatenated
+        // raw h264 segments are the reliable way to make one stream whose
+        // SPS (and therefore frame size) changes halfway through.
+        let Some((_temp, path)) = make_size_change_video() else {
+            return;
+        };
+        let decoder = VideoDecoder::new(&path, HwAccel::Software).expect("decoder");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut saw_old_size = false;
+        let mut saw_new_size = false;
+        while std::time::Instant::now() < deadline && !saw_new_size {
+            if let Some(frame) = decoder.next_frame() {
+                if (frame.width, frame.height) == (64, 64) {
+                    saw_old_size = true;
+                }
+                if (frame.width, frame.height) == (128, 64) {
+                    saw_new_size = true;
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(saw_old_size, "expected frames at the original 64x64 size");
+        assert!(
+            saw_new_size,
+            "expected frames at the new 128x64 size after the change"
+        );
+    }
+
+    fn make_size_change_video() -> Option<(tempfile::TempDir, std::path::PathBuf)> {
+        let temp = tempfile::tempdir().ok()?;
+        let seg = |name: &str, size: &str| -> Option<std::path::PathBuf> {
+            let path = temp.path().join(name);
+            let status = std::process::Command::new("ffmpeg")
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("testsrc=duration=1:size={size}:rate=10"),
+                    "-c:v",
+                    "libx264",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-g",
+                    "1",
+                    "-y",
+                ])
+                .arg(&path)
+                .status()
+                .ok()?;
+            status.success().then_some(path)
+        };
+        let first = seg("a.h264", "64x64")?;
+        let second = seg("b.h264", "128x64")?;
+        let joined = temp.path().join("joined.h264");
+        let mut out = std::fs::File::create(&joined).ok()?;
+        use std::io::Write;
+        out.write_all(&std::fs::read(&first).ok()?).ok()?;
+        out.write_all(&std::fs::read(&second).ok()?).ok()?;
+        drop(out);
+        Some((temp, joined))
     }
 
     fn make_test_video() -> Option<(tempfile::TempDir, std::path::PathBuf)> {
