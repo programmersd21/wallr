@@ -44,6 +44,8 @@ pub enum DecoderState {
     SoftwareActive,
     SoftwareFallback,
     Failed,
+    /// non-looping stream reached EOF and every delayed frame was drained.
+    Ended,
 }
 
 impl DecoderState {
@@ -57,6 +59,7 @@ impl DecoderState {
             Self::SoftwareActive => 3,
             Self::SoftwareFallback => 4,
             Self::Failed => 5,
+            Self::Ended => 6,
         }
     }
 
@@ -67,6 +70,7 @@ impl DecoderState {
             3 => Self::SoftwareActive,
             4 => Self::SoftwareFallback,
             5 => Self::Failed,
+            6 => Self::Ended,
             _ => Self::Initializing,
         }
     }
@@ -79,6 +83,7 @@ impl DecoderState {
             Self::SoftwareActive => "software active",
             Self::SoftwareFallback => "software fallback",
             Self::Failed => "failed",
+            Self::Ended => "ended",
         }
     }
 }
@@ -151,7 +156,9 @@ impl HwAccel {
 pub struct VideoMetadata {
     pub width: u32,
     pub height: u32,
-    pub duration: Duration,
+    /// container-reported duration, or `None` when the container does not
+    /// publish one (unknown-duration streams loop by derived PTS instead).
+    pub duration: Option<Duration>,
     pub fps: f64,
     pub codec: String,
     pub format: String,
@@ -242,6 +249,7 @@ type SeekRequest = (Duration, u64, std::sync::mpsc::Sender<SeekAck>);
 
 enum DecoderControl {
     Seek(SeekRequest),
+    SetLoopVideo(bool),
 }
 
 /// owns the decode thread and the shared state it talks through: atomics for
@@ -466,24 +474,7 @@ impl VideoDecoder {
             30.0
         };
 
-        let duration = {
-            let duration_ts = stream.duration();
-            let time_base = stream.time_base();
-            let seconds = if duration_ts > 0 && time_base.denominator() > 0 {
-                duration_ts as f64 * time_base.numerator() as f64 / time_base.denominator() as f64
-            } else {
-                ictx.duration() as f64 / ffmpeg::ffi::AV_TIME_BASE as f64
-            };
-            let seconds = if seconds.is_finite() && seconds > 0.0 {
-                seconds
-            } else {
-                // a zero or unknown duration cannot drive timestamp-based
-                // scheduling. use a long finite fallback instead of fabricating
-                // a 1 ms duration or rejecting every non-zero-pts frame.
-                3600.0
-            };
-            duration_from_seconds(seconds)?
-        };
+        let duration = container_duration(&stream, ictx.duration());
 
         if width == 0 || height == 0 {
             return Err(VideoError::UnsupportedFormat(
@@ -491,7 +482,9 @@ impl VideoDecoder {
             ));
         }
         validate_video_dimensions(width, height)?;
-        let total_frames = (duration.as_secs_f64() * fps).min(u64::MAX as f64) as u64;
+        let total_frames = duration
+            .map(|d| (d.as_secs_f64() * fps).min(u64::MAX as f64) as u64)
+            .unwrap_or(0);
 
         Ok(VideoMetadata {
             width,
@@ -728,6 +721,18 @@ impl VideoDecoder {
             }
         };
 
+        let known_duration = container_duration(&stream, ictx.duration());
+        // nominal frame interval for deriving a loop length when the
+        // container publishes no duration (30 fps guess, as elsewhere).
+        let nominal_interval = {
+            let rate = stream.avg_frame_rate();
+            if rate.numerator() > 0 && rate.denominator() > 0 {
+                Duration::from_secs_f64(f64::from(rate.denominator()) / f64::from(rate.numerator()))
+            } else {
+                Duration::from_millis(33)
+            }
+        };
+
         let (mut decoder, used_hw, initial_state) = Self::build_decoder(&stream, hw_accel)?;
         tracing::info!("Decoder in use: {}", used_hw.name());
         decoder_state.store(initial_state.code(), Ordering::Release);
@@ -754,36 +759,47 @@ impl VideoDecoder {
         let mut sw_frame = ffmpeg::frame::Video::empty();
         let mut converted_frame = ffmpeg::frame::Video::empty();
 
+        // absolute-timeline state: frames handed to the scheduler carry
+        // `loop_offset + in-loop pts`; the offset grows by the effective
+        // loop length at each wrap and resets to zero on seek (the
+        // scheduler rebases to the seek target at the same moment).
+        let mut loop_video = loop_video;
+        let mut loop_offset = Duration::ZERO;
+        let mut pts_base = Duration::ZERO;
+        let mut last_frame_interval: Option<Duration> = None;
+        // a packet demuxed but not yet sent to the decoder. pausing or
+        // breaking out for a seek must never lose it (seek drops it on
+        // purpose: the position changes).
+        let mut held_packet: Option<(usize, ffmpeg::packet::Packet)> = None;
+        // true between packet EOF (`send_eof` called) and the decoder
+        // draining empty.
+        let mut flushing_eof = false;
+        // non-looping EOF reached and drained; parked until seek/stop.
+        let mut ended = false;
+
         'outer: loop {
             if stop_flag.load(Ordering::Relaxed) {
                 break;
             }
 
             // coalesce control messages before doing any work: only the last
-            // seek matters, earlier ones get a "superseded" ack below.
-            while let Ok(control) = control_rx.try_recv() {
-                match control {
-                    DecoderControl::Seek((ts, epoch, ack)) => {
-                        if let Some(previous) = pending_seek.take() {
-                            let _ = previous.2.send((
-                                previous.1,
-                                Some(VideoError::SeekFailed(
-                                    previous.0,
-                                    anyhow::anyhow!("seek superseded"),
-                                )),
-                            ));
-                        }
-                        pending_seek = Some((ts, epoch, ack));
-                    }
-                }
-            }
+            // seek matters, earlier ones get a "superseded" ack.
+            collect_control(&control_rx, &mut pending_seek, &mut loop_video);
             paused = pause_requested.load(Ordering::Acquire);
 
             if let Some((ts, epoch, ack)) = pending_seek.take() {
+                // a seek owns the timeline: a held packet and EOF-flush
+                // state belong to the old position.
+                held_packet = None;
+                flushing_eof = false;
+                ended = false;
                 match Self::apply_seek(&mut ictx, &mut decoder, ts) {
                     Ok(()) => {
                         last_good_position = ts;
                         last_output_pts = None;
+                        loop_offset = Duration::ZERO;
+                        pts_base = ts;
+                        frame_index = 0;
                         // frames queued before the seek are from the old position.
                         if let Ok(mut queue) = frame_queue.lock() {
                             queue.clear();
@@ -797,6 +813,9 @@ impl VideoDecoder {
                         // longer trustworthy.
                         if Self::apply_seek(&mut ictx, &mut decoder, last_good_position).is_ok() {
                             last_output_pts = None;
+                            loop_offset = Duration::ZERO;
+                            pts_base = last_good_position;
+                            frame_index = 0;
                             if let Ok(mut queue) = frame_queue.lock() {
                                 queue.clear();
                             }
@@ -816,56 +835,84 @@ impl VideoDecoder {
                 continue;
             }
 
-            for (stream, packet) in ictx.packets() {
+            if ended {
+                // non-looping stream finished and drained. park until a
+                // seek (handled above) or stop arrives.
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+
+            // feed loop: demux -> decode -> queue. packets are pulled one at
+            // a time through `held_packet` so breaking out for pause/seek
+            // never loses an already-demuxed packet. at packet EOF we call
+            // `send_eof` and keep receiving through the same processing path
+            // until the decoder is drained, so delayed frames are delivered
+            // instead of discarded.
+            let mut drained_eof = false;
+            'feed: loop {
                 if stop_flag.load(Ordering::Relaxed) {
                     break 'outer;
                 }
 
-                while let Ok(control) = control_rx.try_recv() {
-                    match control {
-                        DecoderControl::Seek((ts, epoch, ack)) => {
-                            if let Some(previous) = pending_seek.take() {
-                                let _ = previous.2.send((
-                                    previous.1,
-                                    Some(VideoError::SeekFailed(
-                                        previous.0,
-                                        anyhow::anyhow!("seek superseded"),
-                                    )),
-                                ));
+                if !flushing_eof {
+                    let next = match held_packet.take() {
+                        Some(held) => Some(held),
+                        None => ictx
+                            .packets()
+                            .next()
+                            .map(|(stream, packet)| (stream.index(), packet)),
+                    };
+                    match next {
+                        Some((stream_index, packet)) => {
+                            held_packet = Some((stream_index, packet));
+                            collect_control(&control_rx, &mut pending_seek, &mut loop_video);
+                            paused = pause_requested.load(Ordering::Acquire);
+                            // break out so the seek/pause handling at the top
+                            // of 'outer runs promptly. the held packet is
+                            // kept (pause) or dropped by the seek handler.
+                            if paused || pending_seek.is_some() {
+                                break 'feed;
                             }
-                            pending_seek = Some((ts, epoch, ack));
+                            if let Some((stream_index, packet)) = held_packet.take() {
+                                if stream_index != video_stream_index {
+                                    // audio and subtitle packets: demuxed,
+                                    // then ignored.
+                                    continue 'feed;
+                                }
+                                // a corrupt or transiently unreadable packet
+                                // must not end playback: skip it and keep
+                                // decoding. previously a single send_packet
+                                // error terminated the thread, silently
+                                // freezing the video forever.
+                                if let Err(e) = decoder.send_packet(&packet) {
+                                    tracing::warn!("video packet skipped: {e}");
+                                    continue 'feed;
+                                }
+                            }
+                        }
+                        None => {
+                            // packet EOF: flush the decoder; delayed frames
+                            // are received through the normal path below.
+                            let _ = decoder.send_eof();
+                            flushing_eof = true;
                         }
                     }
                 }
-                paused = pause_requested.load(Ordering::Acquire);
-                // break out of the packet loop so the seek/pause handling at
-                // the top of 'outer runs promptly.
-                if paused || pending_seek.is_some() {
-                    break;
-                }
 
-                if stream.index() != video_stream_index {
-                    // audio and subtitle packets: demuxed, then ignored.
-                    continue;
-                }
-
-                // a corrupt or transiently unreadable packet must not end
-                // wallpaper playback: skip it and keep decoding. previously a
-                // single `send_packet` error terminated the thread, silently
-                // freezing the video forever.
-                if let Err(e) = decoder.send_packet(&packet) {
-                    tracing::warn!("video packet skipped: {e}");
-                    continue;
-                }
-
-                while decoder.receive_frame(&mut decoded_frame).is_ok() {
+                // receive/process loop: one copy serves packet-driven frames
+                // and the EOF flush.
+                loop {
                     if stop_flag.load(Ordering::Relaxed) {
                         break 'outer;
                     }
+                    if decoder.receive_frame(&mut decoded_frame).is_err() {
+                        // need another packet, or fully drained at EOF.
+                        break;
+                    }
 
-                    // a full queue is backpressure, not a decoder failure. do
-                    // not block forever and do not terminate the decoder. the
-                    // consumer owns presentation timing, so replace the
+                    // a full queue is backpressure, not a decoder failure.
+                    // do not block forever and do not terminate the decoder.
+                    // the consumer owns presentation timing, so replace the
                     // oldest queued frame when necessary and keep the newest
                     // frame available.
                     let mut interrupted = false;
@@ -873,22 +920,7 @@ impl VideoDecoder {
                         if stop_flag.load(Ordering::Relaxed) {
                             break 'outer;
                         }
-                        while let Ok(control) = control_rx.try_recv() {
-                            match control {
-                                DecoderControl::Seek((ts, epoch, ack)) => {
-                                    if let Some(previous) = pending_seek.take() {
-                                        let _ = previous.2.send((
-                                            previous.1,
-                                            Some(VideoError::SeekFailed(
-                                                previous.0,
-                                                anyhow::anyhow!("seek superseded"),
-                                            )),
-                                        ));
-                                    }
-                                    pending_seek = Some((ts, epoch, ack));
-                                }
-                            }
-                        }
+                        collect_control(&control_rx, &mut pending_seek, &mut loop_video);
                         paused = pause_requested.load(Ordering::Acquire);
                         if pending_seek.is_some() {
                             interrupted = true;
@@ -908,12 +940,15 @@ impl VideoDecoder {
                         thread::sleep(Duration::from_millis(2));
                     }
                     if interrupted {
-                        break;
+                        // the seek handler flushes the decoder, so dropping
+                        // this in-flight frame is safe.
+                        break 'feed;
                     }
 
                     let pts_duration = match pts_to_duration(
                         decoded_frame.timestamp(),
                         time_base,
+                        pts_base,
                         frame_index,
                         &mut pts_origin,
                     ) {
@@ -993,11 +1028,18 @@ impl VideoDecoder {
                         }
                     };
 
+                    if let Some(previous) = last_output_pts
+                        && pts_duration > previous
+                    {
+                        last_frame_interval = Some(pts_duration - previous);
+                    }
                     let video_frame = VideoFrame {
                         data,
                         width,
                         height,
-                        pts: pts_duration,
+                        // absolute timeline: the scheduler compares against
+                        // its own monotonic clock, seam included.
+                        pts: loop_offset.saturating_add(pts_duration),
                         index: frame_index,
                     };
                     last_output_pts = Some(pts_duration);
@@ -1016,6 +1058,7 @@ impl VideoDecoder {
                                 dropped_frames.fetch_add(dropped as u64, Ordering::Relaxed);
                                 // only move the recovery point forward for
                                 // frames that actually made it into the queue.
+                                // in-loop pts: recovery seeks are demuxer seeks.
                                 last_good_position = pts_duration;
                             }
                             Err(_) => {
@@ -1024,31 +1067,39 @@ impl VideoDecoder {
                         }
                     }
                 }
+
+                if flushing_eof {
+                    drained_eof = true;
+                    break 'feed;
+                }
+                // otherwise the decoder needs another packet: loop the feed.
             }
 
-            tracing::debug!("End of stream after {} frames, looping", frame_index);
-            // flush whatever the decoder still holds before deciding what
-            // "end of stream" means.
-            while decoder.receive_frame(&mut decoded_frame).is_ok() {
-                if stop_flag.load(Ordering::Relaxed) {
-                    break 'outer;
+            if drained_eof && !paused {
+                flushing_eof = false;
+                if loop_video {
+                    tracing::debug!("End of stream after {} frames, looping", frame_index);
+                    // advance the absolute timeline by this loop's length
+                    // (known container duration, or derived from decoded
+                    // pts) before rewinding, so the next loop's frames line
+                    // up with the scheduler's monotonic clock.
+                    let effective = effective_loop_duration(
+                        known_duration,
+                        last_output_pts,
+                        last_frame_interval.unwrap_or(nominal_interval),
+                    );
+                    loop_offset = loop_offset.saturating_add(effective);
+                    ictx.seek(0, ..)
+                        .map_err(|e| VideoError::SeekFailed(Duration::ZERO, e.into()))?;
+                    decoder.flush();
+                    frame_index = 0;
+                    pts_base = Duration::ZERO;
+                    last_output_pts = None;
+                } else {
+                    ended = true;
+                    decoder_state.store(DecoderState::Ended.code(), Ordering::Release);
+                    tracing::debug!("Video ended after {} frames (non-looping)", frame_index);
                 }
-            }
-            if stop_flag.load(Ordering::Relaxed) {
-                break;
-            }
-            if loop_video && !paused {
-                // rewind the demuxer and reset the decoder. pts_origin stays -
-                // looping continues the same timeline.
-                ictx.seek(0, ..)
-                    .map_err(|e| VideoError::SeekFailed(Duration::ZERO, e.into()))?;
-                decoder.flush();
-                last_output_pts = None;
-            } else if !paused {
-                // reached the end without looping (single play-through).
-                // stay parked so pause/seek/stop still work, and a later
-                // seek restarts the stream from the requested position.
-                thread::sleep(Duration::from_millis(50));
             }
         }
 
@@ -1131,6 +1182,14 @@ impl VideoDecoder {
 
     pub fn resume(&self) {
         self.pause_requested.store(false, Ordering::Release);
+    }
+
+    /// changes loop behaviour on the decode thread without reopening the
+    /// file. takes effect at the next EOF (or immediately for a parked
+    /// ended stream looping back around is still required — see
+    /// `seek(Duration::ZERO)` to restart an ended non-looping stream).
+    pub fn set_loop_video(&self, enabled: bool) {
+        let _ = self.control_tx.send(DecoderControl::SetLoopVideo(enabled));
     }
 
     pub fn seek(&self, timestamp: Duration) -> VideoResult<()> {
@@ -1361,6 +1420,71 @@ fn ensure_ffmpeg_init() -> VideoResult<()> {
         .map(|_| ())
 }
 
+/// container-reported duration in seconds, converted safely. `None` means
+/// the container publishes no usable duration (stream and container both
+/// silent or invalid) — callers must not fabricate one.
+fn container_duration(
+    stream: &ffmpeg::format::stream::Stream,
+    ictx_duration: i64,
+) -> Option<Duration> {
+    let duration_ts = stream.duration();
+    let time_base = stream.time_base();
+    let seconds = if duration_ts > 0 && time_base.denominator() > 0 {
+        duration_ts as f64 * time_base.numerator() as f64 / time_base.denominator() as f64
+    } else {
+        ictx_duration as f64 / ffmpeg::ffi::AV_TIME_BASE as f64
+    };
+    if seconds.is_finite() && seconds > 0.0 {
+        duration_from_seconds(seconds).ok()
+    } else {
+        None
+    }
+}
+
+/// how long one loop of this stream is, for advancing the decoder's absolute
+/// loop offset at a wrap. a known container duration wins; otherwise derive
+/// it from the decoded timeline: last in-loop pts plus one frame interval.
+fn effective_loop_duration(
+    known: Option<Duration>,
+    last_in_loop_pts: Option<Duration>,
+    frame_interval: Duration,
+) -> Duration {
+    match known {
+        Some(duration) if !duration.is_zero() => duration,
+        _ => last_in_loop_pts
+            .unwrap_or(Duration::ZERO)
+            .saturating_add(frame_interval),
+    }
+}
+
+/// coalesces pending control messages: only the newest seek survives (older
+/// ones are acked as superseded), loop-mode changes apply immediately.
+fn collect_control(
+    control_rx: &Receiver<DecoderControl>,
+    pending_seek: &mut Option<SeekRequest>,
+    loop_video: &mut bool,
+) {
+    while let Ok(control) = control_rx.try_recv() {
+        match control {
+            DecoderControl::Seek(request) => {
+                if let Some(previous) = pending_seek.take() {
+                    let _ = previous.2.send((
+                        previous.1,
+                        Some(VideoError::SeekFailed(
+                            previous.0,
+                            anyhow::anyhow!("seek superseded"),
+                        )),
+                    ));
+                }
+                *pending_seek = Some(request);
+            }
+            DecoderControl::SetLoopVideo(enabled) => {
+                *loop_video = enabled;
+            }
+        }
+    }
+}
+
 /// converts untrusted container timing to a `Duration` without panicking on
 /// NaN, negative, infinite, or beyond-`Duration::MAX` values.
 fn duration_from_seconds(seconds: f64) -> VideoResult<Duration> {
@@ -1385,15 +1509,20 @@ fn duration_from_seconds(seconds: f64) -> VideoResult<Duration> {
 fn pts_to_duration(
     timestamp: Option<i64>,
     time_base: ffmpeg::Rational,
+    fallback_base: Duration,
     frame_index: u64,
     pts_origin: &mut Option<f64>,
 ) -> Option<Duration> {
     let pts = match timestamp {
         Some(pts) => pts,
         None => {
-            // missing pts: fall back to the nominal position of this frame in
-            // the stream. bounds-checked against 30fps decode leftovers.
-            return Duration::try_from_secs_f64(frame_index as f64 / 30.0).ok();
+            // missing pts: fall back to the nominal position of this frame
+            // since the last loop/seek boundary. `fallback_base` is the seek
+            // target (zero after a natural loop), so synthetic pts restart
+            // at each boundary instead of accumulating across loops.
+            return Duration::try_from_secs_f64(frame_index as f64 / 30.0)
+                .ok()
+                .map(|offset| fallback_base.saturating_add(offset));
         }
     };
     if time_base.numerator() <= 0 || time_base.denominator() <= 0 {
@@ -1933,6 +2062,176 @@ mod tests {
         Some((temp, joined))
     }
 
+    #[test]
+    fn loop_wrap_uses_absolute_monotonic_pts() {
+        // frames must not wrap back to zero at the loop seam: the decoder
+        // adds a loop offset so pts keep increasing across loops (the
+        // scheduler's monotonic timeline depends on it).
+        let Some((_temp, path)) = make_test_video() else {
+            return;
+        };
+        let decoder = VideoDecoder::new(&path, HwAccel::Software).expect("decoder");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut last_pts = Duration::ZERO;
+        let mut crossed_wrap = false;
+        let mut count = 0u64;
+        while std::time::Instant::now() < deadline && !crossed_wrap {
+            match decoder.next_frame() {
+                Some(frame) => {
+                    count += 1;
+                    assert!(
+                        frame.pts >= last_pts,
+                        "pts went backwards: {last_pts:?} -> {:?}",
+                        frame.pts
+                    );
+                    last_pts = frame.pts;
+                    if frame.pts >= Duration::from_secs(2) {
+                        crossed_wrap = true;
+                    }
+                }
+                None => std::thread::sleep(Duration::from_millis(2)),
+            }
+        }
+        assert!(
+            crossed_wrap,
+            "never crossed the 2s loop seam ({count} frames)"
+        );
+        assert!(
+            count > 20,
+            "expected >20 frames across the wrap, got {count}"
+        );
+    }
+
+    #[test]
+    fn eof_drains_delayed_frames_before_looping() {
+        // with B-frame reordering the decoder still holds frames at packet
+        // EOF. send_eof + drain must deliver every frame of the loop before
+        // wrapping (previously the drain discarded them).
+        let Some((_temp, path)) = make_bframe_video() else {
+            return;
+        };
+        let decoder = VideoDecoder::new(&path, HwAccel::Software).expect("decoder");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut first_loop_frames = 0u64;
+        let mut done = false;
+        while std::time::Instant::now() < deadline && !done {
+            match decoder.next_frame() {
+                Some(frame) => {
+                    if frame.pts < Duration::from_secs(2) {
+                        first_loop_frames += 1;
+                    } else {
+                        done = true;
+                    }
+                }
+                None => std::thread::sleep(Duration::from_millis(2)),
+            }
+        }
+        assert!(done, "never reached the second loop");
+        assert_eq!(
+            first_loop_frames, 20,
+            "first loop must deliver all 20 frames (delayed frames drained at EOF)"
+        );
+    }
+
+    #[test]
+    fn pause_resume_does_not_drop_packets() {
+        // pausing must not lose the packet that was already demuxed when
+        // pause landed: pts must stay contiguous across pause/resume cycles.
+        let Some((_temp, path)) = make_test_video() else {
+            return;
+        };
+        let decoder = VideoDecoder::new(&path, HwAccel::Software).expect("decoder");
+        let mut pts_list: Vec<Duration> = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let mut cycles = 0;
+        while pts_list.len() < 30 && std::time::Instant::now() < deadline {
+            match decoder.next_frame() {
+                Some(frame) => {
+                    pts_list.push(frame.pts);
+                    if pts_list.len() == 6 * (cycles + 1) && cycles < 4 {
+                        cycles += 1;
+                        decoder.pause();
+                        std::thread::sleep(Duration::from_millis(150));
+                        decoder.resume();
+                    }
+                }
+                None => std::thread::sleep(Duration::from_millis(2)),
+            }
+        }
+        assert!(pts_list.len() >= 30, "only {} frames", pts_list.len());
+        for pair in pts_list.windows(2) {
+            // monotonic with no gap larger than two frame intervals (100ms
+            // nominal at 10fps; 250ms allowance for the seek-free seeks the
+            // decoder does at the loop seam is not needed here since pts are
+            // absolute, but early frames from the queue may straddle pauses).
+            assert!(
+                pair[1] >= pair[0] && pair[1].saturating_sub(pair[0]) <= Duration::from_millis(250),
+                "pts gap or regression across pause: {:?} -> {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+
+    #[test]
+    fn non_looping_decoder_reports_ended() {
+        let Some((_temp, path)) = make_test_video() else {
+            return;
+        };
+        let decoder =
+            VideoDecoder::with_preload(&path, HwAccel::Software, 2, false).expect("decoder");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut count = 0u64;
+        let mut ended = false;
+        while std::time::Instant::now() < deadline {
+            if decoder.decoder_state() == DecoderState::Ended {
+                ended = true;
+                // frames already queued still belong to the finished loop.
+                while decoder.next_frame().is_some() {
+                    count += 1;
+                }
+                break;
+            }
+            match decoder.next_frame() {
+                Some(_) => count += 1,
+                None => std::thread::sleep(Duration::from_millis(2)),
+            }
+        }
+        assert!(ended, "non-looping decoder never reported Ended");
+        assert!(count >= 19, "expected ~20 frames before Ended, got {count}");
+    }
+
+    fn make_bframe_video() -> Option<(tempfile::TempDir, std::path::PathBuf)> {
+        let temp = tempfile::tempdir().ok()?;
+        let path = temp.path().join("bframe-test.mp4");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=2:size=64x64:rate=10",
+                "-c:v",
+                "mpeg4",
+                "-bf",
+                "2",
+                "-g",
+                "1",
+                "-q:v",
+                "2",
+                "-y",
+            ])
+            .arg(&path)
+            .status()
+            .ok()?;
+        if !status.success() {
+            return None;
+        }
+        Some((temp, path))
+    }
+
     fn make_test_video() -> Option<(tempfile::TempDir, std::path::PathBuf)> {
         // 2s of testsrc at 10fps, all keyframes so seeks are cheap and exact.
         let temp = tempfile::tempdir().ok()?;
@@ -2169,6 +2468,42 @@ mod tests {
         assert!(copy_packed_rows(&[0; 15], 5, 3, 3).is_ok());
     }
     #[test]
+    fn effective_loop_duration_prefers_known_then_derives_from_pts() {
+        // known container duration wins outright.
+        assert_eq!(
+            effective_loop_duration(
+                Some(Duration::from_secs(8)),
+                Some(Duration::from_millis(7900)),
+                Duration::from_millis(100),
+            ),
+            Duration::from_secs(8)
+        );
+        // unknown duration: derive from the last decoded pts + one interval.
+        assert_eq!(
+            effective_loop_duration(
+                None,
+                Some(Duration::from_millis(7900)),
+                Duration::from_millis(100),
+            ),
+            Duration::from_secs(8)
+        );
+        // nothing decoded yet: a single nominal interval, never 3600s.
+        assert_eq!(
+            effective_loop_duration(None, None, Duration::from_millis(33)),
+            Duration::from_millis(33)
+        );
+        // a zero container duration is as good as unknown.
+        assert_eq!(
+            effective_loop_duration(
+                Some(Duration::ZERO),
+                Some(Duration::from_secs(2)),
+                Duration::from_millis(40),
+            ),
+            Duration::from_millis(2040)
+        );
+    }
+
+    #[test]
     fn untrusted_duration_values_never_panic() {
         for value in [f64::NAN, f64::INFINITY, -1.0, f64::MAX] {
             assert!(duration_from_seconds(value).is_err(), "{value}");
@@ -2187,11 +2522,11 @@ fn normalizes_negative_start_pts_without_dropping_frames() {
     let time_base = ffmpeg::Rational(1, 1000);
     let mut origin = None;
     assert_eq!(
-        pts_to_duration(Some(-80), time_base, 0, &mut origin),
+        pts_to_duration(Some(-80), time_base, Duration::ZERO, 0, &mut origin),
         Some(Duration::ZERO)
     );
     assert_eq!(
-        pts_to_duration(Some(-64), time_base, 1, &mut origin),
+        pts_to_duration(Some(-64), time_base, Duration::ZERO, 1, &mut origin),
         Some(Duration::from_millis(16))
     );
 }
