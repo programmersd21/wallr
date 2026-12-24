@@ -27,9 +27,9 @@
       in
       {
         packages = {
-          wallr = pkgs.rustPlatform.buildRustPackage {
-            pname = "wallr";
-            version = "0.9.0";
+            wallr = pkgs.rustPlatform.buildRustPackage {
+              pname = "wallr";
+              version = "0.10.0";
             src = self;
 
             cargoLock.lockFile = ./Cargo.lock;

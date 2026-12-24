@@ -26,7 +26,7 @@ the installed client reports its version like this:
 
 ```text
 $ wallr --version
-wallr 0.9.0
+wallr 0.10.0
 ```
 
 ## install

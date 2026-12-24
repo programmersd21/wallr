@@ -8,6 +8,8 @@ on:
       - '.github/workflows/ci.yml'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'flake.nix'
+      - 'flake.lock'
       - '.cargo/**'
       - 'rust-toolchain'
       - 'rust-toolchain.toml'
@@ -24,6 +26,8 @@ on:
       - '.github/workflows/ci.yml'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'flake.nix'
+      - 'flake.lock'
       - '.cargo/**'
       - 'rust-toolchain'
       - 'rust-toolchain.toml'
@@ -104,7 +108,7 @@ jobs:
             test "$crate_version" = "$VERSION"
           done
           grep -Fq "version = \"$VERSION\"" flake.nix
-          test "$VERSION" = "0.9.0"
+          test "$VERSION" = "0.10.0"
           grep -q "## \[0.9.0\]" CHANGELOG.md
 
   msrv:
