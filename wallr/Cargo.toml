@@ -41,6 +41,7 @@ colored.workspace = true
 
 # Async runtime
 tokio.workspace = true
+dirs.workspace = true
 
 # Logging
 tracing.workspace = true

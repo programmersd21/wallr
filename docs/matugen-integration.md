@@ -18,6 +18,9 @@ reload:
   - waybar
 ```
 
+`waybar` is an approved implicit `SIGUSR2` reload target. For other programs,
+configure an explicit command, such as `my-barctl reload`.
+
 wallr supports `matugen`, `wallust`, `pywal`, or `none`. install the selected
 program separately. use `wallr doctor` to check which providers are available.
 

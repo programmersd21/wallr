@@ -103,8 +103,7 @@ fn cover_uv(uv: vec2<f32>, image_resolution: vec2<f32>, screen_resolution: vec2<
     return result;
 }
 
-// fit: whole image visible, empty space letterboxed (sampled outside 0..1,
-// which the clamp-to-edge sampler paints with the border color).
+// fit: whole image visible, with the remaining screen area letterboxed.
 fn fit_uv(uv: vec2<f32>, image_resolution: vec2<f32>, screen_resolution: vec2<f32>) -> vec2<f32> {
     let screen_ratio = screen_resolution.x / max(screen_resolution.y, 1.0);
     let image_ratio = image_resolution.x / max(image_resolution.y, 1.0);
@@ -126,15 +125,19 @@ fn stretch_uv(uv: vec2<f32>) -> vec2<f32> {
 
 // center: native size, centered, aspect preserved.
 fn center_uv(uv: vec2<f32>, image_resolution: vec2<f32>, screen_resolution: vec2<f32>) -> vec2<f32> {
-    let scale_x = screen_resolution.x / max(image_resolution.x, 1.0);
-    let scale_y = screen_resolution.y / max(image_resolution.y, 1.0);
-    let scale = min(scale_x, scale_y);
-    let img_w = image_resolution.x * scale / screen_resolution.x;
-    let img_h = image_resolution.y * scale / screen_resolution.y;
+    let img_w = image_resolution.x / max(screen_resolution.x, 1.0);
+    let img_h = image_resolution.y / max(screen_resolution.y, 1.0);
     let offset_x = (1.0 - img_w) * 0.5;
     let offset_y = (1.0 - img_h) * 0.5;
     let result = (uv - vec2<f32>(offset_x, offset_y)) / vec2<f32>(max(img_w, 0.001), max(img_h, 0.001));
     return result;
+}
+
+fn sample_wallpaper(tex: texture_2d<f32>, samp: sampler, uv: vec2<f32>) -> vec4<f32> {
+    if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    return textureSample(tex, samp, uv);
 }
 
 // tile: repeat the image at native size across the screen.
@@ -333,8 +336,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     // 0: Fade / Simple (pure smooth crossfade)
     if (uniforms.effect_type == 0u) {
-        let color1 = textureSample(t_diffuse1, s_diffuse1, uv_old);
-        let color2 = textureSample(t_diffuse2, s_diffuse2, uv_new);
+        let color1 = sample_wallpaper(t_diffuse1, s_diffuse1, uv_old);
+        let color2 = sample_wallpaper(t_diffuse2, s_diffuse2, uv_new);
         let opacity = mix(uniforms.param_a, uniforms.param_b, p);
         return mix(color1, color2, clamp(opacity, 0.0, 1.0));
     }
@@ -344,8 +347,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // Tight feather: awww-style reveals are pixel-sharp, not soft bands.
         let softness = clamp(max(uniforms.param_a, 0.002), 0.002, 0.25);
         let reveal = linear_wipe_reveal(uv, uniforms.direction, p, softness);
-        let color1 = textureSample(t_diffuse1, s_diffuse1, uv_old);
-        let color2 = textureSample(t_diffuse2, s_diffuse2, uv_new);
+        let color1 = sample_wallpaper(t_diffuse1, s_diffuse1, uv_old);
+        let color2 = sample_wallpaper(t_diffuse2, s_diffuse2, uv_new);
         return mix(color1, color2, reveal);
     }
 
@@ -353,8 +356,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     else if (uniforms.effect_type == 2u) {
         let softness = 0.004;
         let reveal = linear_wipe_reveal(uv, uniforms.direction, p, softness);
-        let color1 = textureSample(t_diffuse1, s_diffuse1, uv_old);
-        let color2 = textureSample(t_diffuse2, s_diffuse2, uv_new);
+        let color1 = sample_wallpaper(t_diffuse1, s_diffuse1, uv_old);
+        let color2 = sample_wallpaper(t_diffuse2, s_diffuse2, uv_new);
         return mix(color1, color2, reveal);
     }
 
@@ -366,24 +369,24 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let envelope = sin(raw_p * 3.14159265);
         let wave = sin(dist * wave_freq * 6.2831853 - raw_p * 6.2831853) * wave_amp * envelope;
         let edge = circular_reveal(uv, uniforms.origin, uniforms.resolution, p, 0.004, wave);
-        let color1 = textureSample(t_diffuse1, s_diffuse1, uv_old);
-        let color2 = textureSample(t_diffuse2, s_diffuse2, uv_new);
+        let color1 = sample_wallpaper(t_diffuse1, s_diffuse1, uv_old);
+        let color2 = sample_wallpaper(t_diffuse2, s_diffuse2, uv_new);
         return mix(color1, color2, edge);
     }
 
     // 4: Grow / Center (expanding circle from origin, swww-style)
     else if (uniforms.effect_type == 4u) {
         let edge = circular_reveal(uv, uniforms.origin, uniforms.resolution, p, 0.004, 0.0);
-        let color1 = textureSample(t_diffuse1, s_diffuse1, uv_old);
-        let color2 = textureSample(t_diffuse2, s_diffuse2, uv_new);
+        let color1 = sample_wallpaper(t_diffuse1, s_diffuse1, uv_old);
+        let color2 = sample_wallpaper(t_diffuse2, s_diffuse2, uv_new);
         return mix(color1, color2, edge);
     }
 
     // 5: Outer (shrinking circle toward origin, swww-style)
     else if (uniforms.effect_type == 5u) {
         let edge = circular_outer_reveal(uv, uniforms.origin, uniforms.resolution, p, 0.004);
-        let color1 = textureSample(t_diffuse1, s_diffuse1, uv_old);
-        let color2 = textureSample(t_diffuse2, s_diffuse2, uv_new);
+        let color1 = sample_wallpaper(t_diffuse1, s_diffuse1, uv_old);
+        let color2 = sample_wallpaper(t_diffuse2, s_diffuse2, uv_new);
         return mix(color1, color2, edge);
     }
 
@@ -398,8 +401,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             cos(uv.y * 12.0 + p * 6.0) * 0.015 * env * intensity,
             sin(uv.x * 12.0 - p * 6.0) * 0.015 * env * intensity
         ) + normalize(d + vec2<f32>(0.0001, 0.0001)) * ripple;
-        let c1 = textureSample(t_diffuse1, s_diffuse1, clamp(uv_old + offset * p, vec2<f32>(0.0), vec2<f32>(1.0)));
-        let c2 = textureSample(t_diffuse2, s_diffuse2, clamp(uv_new - offset * (1.0 - p), vec2<f32>(0.0), vec2<f32>(1.0)));
+        let c1 = sample_wallpaper(t_diffuse1, s_diffuse1, clamp(uv_old + offset * p, vec2<f32>(0.0), vec2<f32>(1.0)));
+        let c2 = sample_wallpaper(t_diffuse2, s_diffuse2, clamp(uv_new - offset * (1.0 - p), vec2<f32>(0.0), vec2<f32>(1.0)));
         let reveal = smoothstep(0.0, 1.0, p + (sin(uv.x * 7.0 + uv.y * 5.0) * 0.12) * env);
         return mix(c1, c2, reveal);
     }
@@ -419,8 +422,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         var acc2 = vec4<f32>(0.0);
         for (var i: i32 = -2; i <= 2; i = i + 1) {
             let s = f32(i) * 0.5;
-            acc1 += textureSample(t_diffuse1, s_diffuse1, clamp(z_old + blur_dir * s, vec2<f32>(0.0), vec2<f32>(1.0)));
-            acc2 += textureSample(t_diffuse2, s_diffuse2, clamp(z_new + blur_dir * s, vec2<f32>(0.0), vec2<f32>(1.0)));
+            acc1 += sample_wallpaper(t_diffuse1, s_diffuse1, clamp(z_old + blur_dir * s, vec2<f32>(0.0), vec2<f32>(1.0)));
+            acc2 += sample_wallpaper(t_diffuse2, s_diffuse2, clamp(z_new + blur_dir * s, vec2<f32>(0.0), vec2<f32>(1.0)));
         }
         return mix(acc1 * 0.2, acc2 * 0.2, p);
     }
@@ -432,12 +435,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let band = floor(uv.y * 24.0);
         let jitter = fract(sin(band * 12.9898 + floor(p * 12.0) * 78.233) * 43758.5453) * 2.0 - 1.0;
         let shift = (0.03 * intensity * env) * (0.5 + 0.5 * jitter);
-        let r1 = textureSample(t_diffuse1, s_diffuse1, clamp(uv_old + vec2<f32>(shift, 0.0), vec2<f32>(0.0), vec2<f32>(1.0))).r;
-        let g1 = textureSample(t_diffuse1, s_diffuse1, uv_old).g;
-        let b1 = textureSample(t_diffuse1, s_diffuse1, clamp(uv_old - vec2<f32>(shift, 0.0), vec2<f32>(0.0), vec2<f32>(1.0))).b;
-        let r2 = textureSample(t_diffuse2, s_diffuse2, clamp(uv_new - vec2<f32>(shift, 0.0), vec2<f32>(0.0), vec2<f32>(1.0))).r;
-        let g2 = textureSample(t_diffuse2, s_diffuse2, uv_new).g;
-        let b2 = textureSample(t_diffuse2, s_diffuse2, clamp(uv_new + vec2<f32>(shift, 0.0), vec2<f32>(0.0), vec2<f32>(1.0))).b;
+        let r1 = sample_wallpaper(t_diffuse1, s_diffuse1, clamp(uv_old + vec2<f32>(shift, 0.0), vec2<f32>(0.0), vec2<f32>(1.0))).r;
+        let g1 = sample_wallpaper(t_diffuse1, s_diffuse1, uv_old).g;
+        let b1 = sample_wallpaper(t_diffuse1, s_diffuse1, clamp(uv_old - vec2<f32>(shift, 0.0), vec2<f32>(0.0), vec2<f32>(1.0))).b;
+        let r2 = sample_wallpaper(t_diffuse2, s_diffuse2, clamp(uv_new - vec2<f32>(shift, 0.0), vec2<f32>(0.0), vec2<f32>(1.0))).r;
+        let g2 = sample_wallpaper(t_diffuse2, s_diffuse2, uv_new).g;
+        let b2 = sample_wallpaper(t_diffuse2, s_diffuse2, clamp(uv_new + vec2<f32>(shift, 0.0), vec2<f32>(0.0), vec2<f32>(1.0))).b;
         let c1 = vec4<f32>(r1, g1, b1, 1.0);
         let c2 = vec4<f32>(r2, g2, b2, 1.0);
         return mix(c1, c2, p);
@@ -450,8 +453,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let n1 = sin(uv.x * 9.0 + p * 4.0) * cos(uv.y * 7.0 - p * 3.0);
         let n2 = cos(uv.x * 6.0 - p * 3.5) * sin(uv.y * 11.0 + p * 4.5);
         let warp = vec2<f32>(n1, n2) * 0.045 * env * intensity;
-        let c1 = textureSample(t_diffuse1, s_diffuse1, clamp(uv_old + warp * p, vec2<f32>(0.0), vec2<f32>(1.0)));
-        let c2 = textureSample(t_diffuse2, s_diffuse2, clamp(uv_new - warp * (1.0 - p), vec2<f32>(0.0), vec2<f32>(1.0)));
+        let c1 = sample_wallpaper(t_diffuse1, s_diffuse1, clamp(uv_old + warp * p, vec2<f32>(0.0), vec2<f32>(1.0)));
+        let c2 = sample_wallpaper(t_diffuse2, s_diffuse2, clamp(uv_new - warp * (1.0 - p), vec2<f32>(0.0), vec2<f32>(1.0)));
         return mix(c1, c2, p);
     }
 
@@ -462,8 +465,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let beam_pos = mix(-0.25, 1.25, p);
         let reveal = smoothstep(beam_pos - 0.12, beam_pos + 0.08, sweep);
         let beam = exp(-pow((sweep - beam_pos) / 0.12, 2.0)) * 0.35 * intensity * sin(p * 3.14159265);
-        let c1 = textureSample(t_diffuse1, s_diffuse1, uv_old);
-        let c2 = textureSample(t_diffuse2, s_diffuse2, uv_new);
+        let c1 = sample_wallpaper(t_diffuse1, s_diffuse1, uv_old);
+        let c2 = sample_wallpaper(t_diffuse2, s_diffuse2, uv_new);
         let base = mix(c2, c1, reveal);
         return vec4<f32>(clamp(base.rgb + vec3<f32>(beam), vec3<f32>(0.0), vec3<f32>(1.0)), base.a);
     }
@@ -474,8 +477,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let cell = floor(uv * vec2<f32>(tiles, tiles * (uniforms.resolution.y / max(uniforms.resolution.x, 1.0))));
         let rnd = fract(sin(dot(cell, vec2<f32>(12.9898, 78.233))) * 43758.5453);
         let reveal = smoothstep(rnd * 0.75, rnd * 0.75 + 0.25, p);
-        let c1 = textureSample(t_diffuse1, s_diffuse1, uv_old);
-        let c2 = textureSample(t_diffuse2, s_diffuse2, uv_new);
+        let c1 = sample_wallpaper(t_diffuse1, s_diffuse1, uv_old);
+        let c2 = sample_wallpaper(t_diffuse2, s_diffuse2, uv_new);
         return mix(c1, c2, reveal);
     }
 
@@ -487,8 +490,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let env = sin(p * 3.14159265);
         let ripple = sin(dist * 32.0 - p * 14.0) * 0.028 * env * intensity;
         let offset = normalize(d + vec2<f32>(0.0001, 0.0001)) * ripple;
-        let c1 = textureSample(t_diffuse1, s_diffuse1, clamp(uv_old + offset, vec2<f32>(0.0), vec2<f32>(1.0)));
-        let c2 = textureSample(t_diffuse2, s_diffuse2, clamp(uv_new - offset, vec2<f32>(0.0), vec2<f32>(1.0)));
+        let c1 = sample_wallpaper(t_diffuse1, s_diffuse1, clamp(uv_old + offset, vec2<f32>(0.0), vec2<f32>(1.0)));
+        let c2 = sample_wallpaper(t_diffuse2, s_diffuse2, clamp(uv_new - offset, vec2<f32>(0.0), vec2<f32>(1.0)));
         let reveal = smoothstep(dist - 0.12, dist + 0.02, p * 0.82);
         return mix(c1, c2, reveal);
     }
@@ -500,11 +503,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         if (dist_from_mid < half_open) {
             let scale = mix(0.88, 1.0, p);
             let inner_uv = (uv_new - vec2<f32>(0.5, 0.5)) / max(scale, 0.001) + vec2<f32>(0.5, 0.5);
-            return textureSample(t_diffuse2, s_diffuse2, clamp(inner_uv, vec2<f32>(0.0), vec2<f32>(1.0)));
+            return sample_wallpaper(t_diffuse2, s_diffuse2, clamp(inner_uv, vec2<f32>(0.0), vec2<f32>(1.0)));
         }
         let side = select(-1.0, 1.0, uv.x >= 0.5);
         let shifted = vec2<f32>(uv_old.x - side * half_open, uv_old.y);
-        return textureSample(t_diffuse1, s_diffuse1, clamp(shifted, vec2<f32>(0.0), vec2<f32>(1.0)));
+        return sample_wallpaper(t_diffuse1, s_diffuse1, clamp(shifted, vec2<f32>(0.0), vec2<f32>(1.0)));
     }
 
     // 14: Swirl (smooth rotational vortex from center)
@@ -526,8 +529,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let uv1 = clamp(uv_old + (rot - d), vec2<f32>(0.0), vec2<f32>(1.0));
         let uv2 = clamp(uv_new + (rot - d) * 0.5, vec2<f32>(0.0), vec2<f32>(1.0));
         return mix(
-            textureSample(t_diffuse1, s_diffuse1, uv1),
-            textureSample(t_diffuse2, s_diffuse2, uv2),
+            sample_wallpaper(t_diffuse1, s_diffuse1, uv1),
+            sample_wallpaper(t_diffuse2, s_diffuse2, uv2),
             p
         );
     }
@@ -541,8 +544,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let p_old = (floor(uv_old * grid) + 0.5) / grid;
         let p_new = (floor(uv_new * grid) + 0.5) / grid;
         return mix(
-            textureSample(t_diffuse1, s_diffuse1, clamp(p_old, vec2<f32>(0.0), vec2<f32>(1.0))),
-            textureSample(t_diffuse2, s_diffuse2, clamp(p_new, vec2<f32>(0.0), vec2<f32>(1.0))),
+            sample_wallpaper(t_diffuse1, s_diffuse1, clamp(p_old, vec2<f32>(0.0), vec2<f32>(1.0))),
+            sample_wallpaper(t_diffuse2, s_diffuse2, clamp(p_new, vec2<f32>(0.0), vec2<f32>(1.0))),
             p
         );
     }
@@ -560,22 +563,22 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let sweep_d = length((uv - orig) * vec2<f32>(aspect, 1.0)) / max(length(vec2<f32>(aspect, 1.0)), 0.001);
 
         // 3x3 Sobel edge detection with calm threshold (only primary silhouettes, no clutter)
-        let tl = dot(textureSample(t_diffuse2, s_diffuse2, clamp(uv_new + vec2<f32>(-texel.x, -texel.y), vec2<f32>(0.0), vec2<f32>(1.0))).rgb, luma_w);
-        let tc = dot(textureSample(t_diffuse2, s_diffuse2, clamp(uv_new + vec2<f32>(0.0, -texel.y), vec2<f32>(0.0), vec2<f32>(1.0))).rgb, luma_w);
-        let tr = dot(textureSample(t_diffuse2, s_diffuse2, clamp(uv_new + vec2<f32>(texel.x, -texel.y), vec2<f32>(0.0), vec2<f32>(1.0))).rgb, luma_w);
-        let ml = dot(textureSample(t_diffuse2, s_diffuse2, clamp(uv_new + vec2<f32>(-texel.x, 0.0), vec2<f32>(0.0), vec2<f32>(1.0))).rgb, luma_w);
-        let mr = dot(textureSample(t_diffuse2, s_diffuse2, clamp(uv_new + vec2<f32>(texel.x, 0.0), vec2<f32>(0.0), vec2<f32>(1.0))).rgb, luma_w);
-        let bl = dot(textureSample(t_diffuse2, s_diffuse2, clamp(uv_new + vec2<f32>(-texel.x, texel.y), vec2<f32>(0.0), vec2<f32>(1.0))).rgb, luma_w);
-        let bc = dot(textureSample(t_diffuse2, s_diffuse2, clamp(uv_new + vec2<f32>(0.0, texel.y), vec2<f32>(0.0), vec2<f32>(1.0))).rgb, luma_w);
-        let br = dot(textureSample(t_diffuse2, s_diffuse2, clamp(uv_new + vec2<f32>(texel.x, texel.y), vec2<f32>(0.0), vec2<f32>(1.0))).rgb, luma_w);
+        let tl = dot(sample_wallpaper(t_diffuse2, s_diffuse2, clamp(uv_new + vec2<f32>(-texel.x, -texel.y), vec2<f32>(0.0), vec2<f32>(1.0))).rgb, luma_w);
+        let tc = dot(sample_wallpaper(t_diffuse2, s_diffuse2, clamp(uv_new + vec2<f32>(0.0, -texel.y), vec2<f32>(0.0), vec2<f32>(1.0))).rgb, luma_w);
+        let tr = dot(sample_wallpaper(t_diffuse2, s_diffuse2, clamp(uv_new + vec2<f32>(texel.x, -texel.y), vec2<f32>(0.0), vec2<f32>(1.0))).rgb, luma_w);
+        let ml = dot(sample_wallpaper(t_diffuse2, s_diffuse2, clamp(uv_new + vec2<f32>(-texel.x, 0.0), vec2<f32>(0.0), vec2<f32>(1.0))).rgb, luma_w);
+        let mr = dot(sample_wallpaper(t_diffuse2, s_diffuse2, clamp(uv_new + vec2<f32>(texel.x, 0.0), vec2<f32>(0.0), vec2<f32>(1.0))).rgb, luma_w);
+        let bl = dot(sample_wallpaper(t_diffuse2, s_diffuse2, clamp(uv_new + vec2<f32>(-texel.x, texel.y), vec2<f32>(0.0), vec2<f32>(1.0))).rgb, luma_w);
+        let bc = dot(sample_wallpaper(t_diffuse2, s_diffuse2, clamp(uv_new + vec2<f32>(0.0, texel.y), vec2<f32>(0.0), vec2<f32>(1.0))).rgb, luma_w);
+        let br = dot(sample_wallpaper(t_diffuse2, s_diffuse2, clamp(uv_new + vec2<f32>(texel.x, texel.y), vec2<f32>(0.0), vec2<f32>(1.0))).rgb, luma_w);
 
         let gx = -tl - 2.0 * ml - bl + tr + 2.0 * mr + br;
         let gy = -tl - 2.0 * tc - tr + bl + 2.0 * bc + br;
         let edge_mag = sqrt(gx * gx + gy * gy) * 1.15 * intensity;
         let edge = smoothstep(0.32, 0.85, edge_mag);
 
-        let c1 = textureSample(t_diffuse1, s_diffuse1, uv_old).rgb;
-        let c2 = textureSample(t_diffuse2, s_diffuse2, uv_new).rgb;
+        let c1 = sample_wallpaper(t_diffuse1, s_diffuse1, uv_old).rgb;
+        let c2 = sample_wallpaper(t_diffuse2, s_diffuse2, uv_new).rgb;
 
         // Soft dimmed stage so the subtle stroke reads cleanly without flashing white
         let dim = smoothstep(0.0, 0.20, t) * (1.0 - smoothstep(0.75, 1.0, t));
@@ -613,7 +616,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
         // Stage steps back: 25% greyer, 20% darker
         let back = smoothstep(0.0, 0.18, t);
-        let st_raw = textureSample(t_diffuse1, s_diffuse1, uv_old).rgb;
+        let st_raw = sample_wallpaper(t_diffuse1, s_diffuse1, uv_old).rgb;
         let st_luma = dot(st_raw, vec3<f32>(0.299, 0.587, 0.114));
         let st = mix(st_raw, vec3<f32>(st_luma), 0.25 * back) * (1.0 - 0.2 * back);
 
@@ -625,10 +628,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // Sobel contour on incoming image
         let texel = 1.5 / max(uniforms.image_resolution, vec2<f32>(1.0));
         let luma_w = vec3<f32>(0.2126, 0.7152, 0.0722);
-        let tl = dot(textureSample(t_diffuse2, s_diffuse2, clamp(uv_ch + vec2<f32>(-texel.x, -texel.y), vec2<f32>(0.0), vec2<f32>(1.0))).rgb, luma_w);
-        let tr = dot(textureSample(t_diffuse2, s_diffuse2, clamp(uv_ch + vec2<f32>(texel.x, -texel.y), vec2<f32>(0.0), vec2<f32>(1.0))).rgb, luma_w);
-        let bl = dot(textureSample(t_diffuse2, s_diffuse2, clamp(uv_ch + vec2<f32>(-texel.x, texel.y), vec2<f32>(0.0), vec2<f32>(1.0))).rgb, luma_w);
-        let br = dot(textureSample(t_diffuse2, s_diffuse2, clamp(uv_ch + vec2<f32>(texel.x, texel.y), vec2<f32>(0.0), vec2<f32>(1.0))).rgb, luma_w);
+        let tl = dot(sample_wallpaper(t_diffuse2, s_diffuse2, clamp(uv_ch + vec2<f32>(-texel.x, -texel.y), vec2<f32>(0.0), vec2<f32>(1.0))).rgb, luma_w);
+        let tr = dot(sample_wallpaper(t_diffuse2, s_diffuse2, clamp(uv_ch + vec2<f32>(texel.x, -texel.y), vec2<f32>(0.0), vec2<f32>(1.0))).rgb, luma_w);
+        let bl = dot(sample_wallpaper(t_diffuse2, s_diffuse2, clamp(uv_ch + vec2<f32>(-texel.x, texel.y), vec2<f32>(0.0), vec2<f32>(1.0))).rgb, luma_w);
+        let br = dot(sample_wallpaper(t_diffuse2, s_diffuse2, clamp(uv_ch + vec2<f32>(texel.x, texel.y), vec2<f32>(0.0), vec2<f32>(1.0))).rgb, luma_w);
         let edge = clamp(length(vec2<f32>(tr - bl, tl - br)) * 2.8 * intensity, 0.0, 1.0);
 
         // Character fills in from outline, then world spreads outward in 4px cells
@@ -637,8 +640,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let cell_noise = fract(sin(dot(floor(cuv_ch * grid), vec2<f32>(127.1, 311.7))) * 43758.5453);
         let dist_center = length(cuv - vec2<f32>(0.5, 0.48)) * 1.3 + cell_noise * 0.18;
 
-        let new_ch = textureSample(t_diffuse2, s_diffuse2, uv_ch).rgb;
-        let new_bg = textureSample(t_diffuse2, s_diffuse2, uv_bg).rgb;
+        let new_ch = sample_wallpaper(t_diffuse2, s_diffuse2, uv_ch).rgb;
+        let new_bg = sample_wallpaper(t_diffuse2, s_diffuse2, uv_bg).rgb;
         let c_in = select(st, new_ch, dist_center <= ti * 1.15);
         let c_out = select(st, new_bg, dist_center <= to_out * 1.25);
         var col = mix(c_out, c_in, smoothstep(0.2, 0.6, edge + (1.0 - dist_center) * 0.35));
@@ -681,7 +684,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let hot = mix(ember, vec3<f32>(1.0), 0.18);
         var c: vec3<f32>;
         if (a > T) {
-            c = textureSample(t_diffuse1, s_diffuse1, uv_old).rgb;
+            c = sample_wallpaper(t_diffuse1, s_diffuse1, uv_old).rgb;
             let ahead = a - T;
             if (flick > 0.985 && ahead < 0.02) {
                 c = mix(c, hot, (1.0 - ahead / 0.02) * 0.8 * step(0.0, T));
@@ -689,7 +692,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         } else {
             let z = 1.0 + 0.025 * (1.0 - p);
             let z_uv = clamp(vec2<f32>(0.5, 0.5) + (uv_new - vec2<f32>(0.5, 0.5)) / z, vec2<f32>(0.0), vec2<f32>(1.0));
-            c = textureSample(t_diffuse2, s_diffuse2, z_uv).rgb;
+            c = sample_wallpaper(t_diffuse2, s_diffuse2, z_uv).rgb;
             let life_t = clamp((T - a) / life, 0.0, 1.0);
             let burn = (1.0 - life_t) * (1.0 - life_t) * 0.85;
             c = mix(c, hot, burn * (0.55 + 0.45 * flick) * 0.85);
@@ -699,5 +702,5 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(clamp(c + front_glow, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
     }
 
-    return textureSample(t_diffuse1, s_diffuse1, uv_old);
+    return sample_wallpaper(t_diffuse1, s_diffuse1, uv_old);
 }

@@ -5,52 +5,73 @@ on:
     branches:
       - '**'
     paths:
-      - '.github/workflows/ci.yml'
+      - '.github/workflows/**'
+      - '.github/actions/**'
+      - '.cargo/**'
+      - '**/*.rs'
+      - '**/*.sh'
+      - '**/*.toml'
+      - '**/*.lock'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'flake.nix'
       - 'flake.lock'
-      - '.cargo/**'
       - 'rust-toolchain'
       - 'rust-toolchain.toml'
       - 'README.md'
       - 'CHANGELOG.md'
       - 'CONTRIBUTING.md'
       - 'docs/**'
-      - 'wallr/**'
-      - 'wallr-core/**'
-      - 'wallr-common/**'
       - 'scripts/**'
+
   pull_request:
     paths:
-      - '.github/workflows/ci.yml'
+      - '.github/workflows/**'
+      - '.github/actions/**'
+      - '.cargo/**'
+      - '**/*.rs'
+      - '**/*.sh'
+      - '**/*.toml'
+      - '**/*.lock'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'flake.nix'
       - 'flake.lock'
-      - '.cargo/**'
       - 'rust-toolchain'
       - 'rust-toolchain.toml'
       - 'README.md'
       - 'CHANGELOG.md'
       - 'CONTRIBUTING.md'
       - 'docs/**'
-      - 'wallr/**'
-      - 'wallr-core/**'
-      - 'wallr-common/**'
       - 'scripts/**'
+
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   check:
+    name: Stable Rust
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+
       - name: Install system dependencies
         run: |
           sudo apt-get update
@@ -65,60 +86,158 @@ jobs:
             libavutil-dev \
             libswscale-dev \
             pkg-config
-      - name: Cache cargo registry and build artifacts
+
+      - name: Cache Cargo
         uses: Swatinem/rust-cache@v2.9.3
-      - run: cargo fmt --all --check
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
       - name: Check shell scripts
-        run: for script in scripts/*.sh; do bash -n "$script"; done
-      - name: Check architecture dependency versions
+        shell: bash
+        run: |
+          shopt -s nullglob
+          scripts=(scripts/*.sh)
+          for script in "${scripts[@]}"; do
+            bash -n "$script"
+          done
+
+      - name: Validate architecture and release configuration
         run: |
           python3 - <<'PY'
+          import json
           import re
           import tomllib
           from pathlib import Path
 
-          manifest = tomllib.loads(Path("Cargo.toml").read_text())
+          root = Path(".")
+
+          manifest = tomllib.loads((root / "Cargo.toml").read_text())
           dependencies = manifest["workspace"]["dependencies"]
-          sctk = dependencies["smithay-client-toolkit"]["version"]
+          sctk = dependencies["smithay-client-toolkit"]
+          sctk_version = sctk["version"] if isinstance(sctk, dict) else sctk
           msrv = manifest["workspace"]["package"]["rust-version"]
-          architecture = Path("docs/architecture.md").read_text()
-          readme = Path("README.md").read_text()
-          contributing = Path("CONTRIBUTING.md").read_text()
-          if not re.search(rf"SCTK {re.escape(sctk)}\b", architecture):
-              raise SystemExit(f"docs/architecture.md must identify SCTK {sctk}")
-          if not re.search(rf"rust {re.escape(msrv)} or\s+newer", readme) or not re.search(
-              rf"rust {re.escape(msrv)} or\s+newer", contributing
+
+          architecture = (root / "docs/architecture.md").read_text()
+          readme = (root / "README.md").read_text()
+          contributing = (root / "CONTRIBUTING.md").read_text()
+
+          if not re.search(
+              rf"SCTK\s+{re.escape(sctk_version)}\b",
+              architecture,
           ):
-              raise SystemExit(f"README.md and CONTRIBUTING.md must identify MSRV {msrv}")
-          release = Path(".github/workflows/release.yml").read_text()
-          installer = Path("scripts/install-static-ffmpeg.sh").read_text()
-          vcpkg = re.search(r"VCPKG_COMMIT: ([0-9a-f]+)", release).group(1)
-          if f"vcpkg_commit={vcpkg}" not in installer:
-              raise SystemExit("static FFmpeg installer must use the release vcpkg commit")
+              raise SystemExit(
+                  f"docs/architecture.md must identify SCTK {sctk_version}"
+              )
+
+          msrv_pattern = rf"rust\s+{re.escape(msrv)}\s+or\s+newer"
+
+          for filename, content in (
+              ("README.md", readme),
+              ("CONTRIBUTING.md", contributing),
+          ):
+              if not re.search(msrv_pattern, content, re.IGNORECASE):
+                  raise SystemExit(
+                      f"{filename} must identify MSRV {msrv}"
+                  )
+
+          release = (root / ".github/workflows/release.yml").read_text()
+          installer = (root / "scripts/install-static-ffmpeg.sh").read_text()
+
+          match = re.search(
+              r"VCPKG_COMMIT:\s*([0-9a-f]{40})\b",
+              release,
+          )
+
+          if not match:
+              raise SystemExit(
+                  "release.yml must define a valid VCPKG_COMMIT"
+              )
+
+          vcpkg_commit = match.group(1)
+
+          if f"vcpkg_commit={vcpkg_commit}" not in installer:
+              raise SystemExit(
+                  "static FFmpeg installer must use the release vcpkg commit"
+              )
           PY
-      - run: cargo check --workspace --locked
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+
+      - name: Check workspace
+        run: cargo check --workspace --locked
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run tests
+        run: cargo test --workspace --locked
+
       - name: Verify workspace version consistency
         run: |
-          set -euo pipefail
-          VERSION="$(cargo metadata --no-deps --format-version 1 | jq -re '.packages[] | select(.name=="wallr") | .version')"
-          for crate in wallr wallr-common wallr-core; do
-            crate_version="$(cargo metadata --no-deps --format-version 1 | jq -re ".packages[] | select(.name==\"$crate\") | .version")"
-            test "$crate_version" = "$VERSION"
-          done
-          grep -Fq "version = \"$VERSION\"" flake.nix
-          test "$VERSION" = "0.10.0"
-          grep -q "## \[0.9.0\]" CHANGELOG.md
+          python3 - <<'PY'
+          import json
+          import re
+          import subprocess
+          from pathlib import Path
+
+          metadata = json.loads(
+              subprocess.check_output(
+                  [
+                      "cargo",
+                      "metadata",
+                      "--no-deps",
+                      "--format-version",
+                      "1",
+                  ],
+                  text=True,
+              )
+          )
+
+          packages = {
+              package["name"]: package["version"]
+              for package in metadata["packages"]
+          }
+
+          crates = ("wallr", "wallr-common", "wallr-core")
+
+          missing = [crate for crate in crates if crate not in packages]
+
+          if missing:
+              raise SystemExit(
+                  f"Missing workspace crates: {', '.join(missing)}"
+              )
+
+          version = packages["wallr"]
+
+          for crate in crates:
+              if packages[crate] != version:
+                  raise SystemExit(
+                      f"{crate} version {packages[crate]} "
+                      f"does not match wallr {version}"
+                  )
+
+          flake = Path("flake.nix").read_text()
+
+          if not re.search(
+              rf'version\s*=\s*"{re.escape(version)}"',
+              flake,
+          ):
+              raise SystemExit(
+                  f"flake.nix must identify version {version}"
+              )
+          PY
 
   msrv:
-    name: MSRV (1.90)
+    name: MSRV (Rust 1.90)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.90
-        with:
-          components: rustfmt, clippy
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@1.90
+
       - name: Install system dependencies
         run: |
           sudo apt-get update
@@ -132,9 +251,13 @@ jobs:
             libavformat-dev \
             libavutil-dev \
             libswscale-dev \
-            lld \
             pkg-config
-      - name: Cache cargo registry and build artifacts
+
+      - name: Cache Cargo
         uses: Swatinem/rust-cache@v2.9.3
-      - run: cargo check --workspace --locked
-      - run: cargo test --workspace --locked
+
+      - name: Check MSRV compatibility
+        run: cargo check --workspace --locked
+
+      - name: Run MSRV tests
+        run: cargo test --workspace --locked

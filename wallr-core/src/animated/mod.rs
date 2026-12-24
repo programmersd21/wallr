@@ -114,6 +114,7 @@ pub struct AnimatedImage {
     /// freshly decoded opaque frames.
     canvas: Vec<u8>,
     scratch: Vec<u8>,
+    scratch_index: Option<usize>,
     /// persistent zstd context, reused across frames (creating one per call
     /// is measurably slower).
     decompressor: zstd::bulk::Decompressor<'static>,
@@ -195,6 +196,7 @@ impl AnimatedImage {
             next_index: 0,
             canvas: vec![0; pixels * 4],
             scratch: vec![0; pixels * 4],
+            scratch_index: None,
             decompressor: zstd::bulk::Decompressor::new()?,
             prev_save: Vec::new(),
             opaque: info.opaque,
@@ -209,6 +211,7 @@ impl AnimatedImage {
         self.next_index = 0;
         self.canvas.fill(0);
         self.prev_save.clear();
+        self.scratch_index = None;
     }
 
     /// decodes the next frame, compositing it onto the canvas and caching it.
@@ -246,6 +249,7 @@ impl AnimatedImage {
         if self.opaque && full_canvas {
             // fast path: nothing to blend, the frame *is* the canvas.
             self.canvas.copy_from_slice(&f.rgba);
+            self.remember_frame(index);
         } else {
             if self.opaque {
                 // the scan advertised an opaque full-canvas stream, but the
@@ -284,20 +288,7 @@ impl AnimatedImage {
             // cache the fully composited frame before applying disposal,
             // which prepares the canvas for the *next* frame rather than this
             // one.
-            let raw_len = self.canvas.len();
-            if index < self.cache.len() && self.cache[index].is_none() {
-                if self.raw_cache {
-                    self.cache_bytes += raw_len;
-                    self.cache[index] = Some(CachedFrame::Raw(self.canvas.clone()));
-                } else {
-                    let compressed = zstd::bulk::compress(&self.canvas, 1)
-                        .unwrap_or_else(|_| self.canvas.clone());
-                    if self.cache_bytes + compressed.len() <= CACHE_BUDGET {
-                        self.cache_bytes += compressed.len();
-                        self.cache[index] = Some(CachedFrame::Zstd(compressed));
-                    }
-                }
-            }
+            self.remember_frame(index);
 
             match f.dispose {
                 DisposalMethod::Background => {
@@ -321,6 +312,29 @@ impl AnimatedImage {
 
         self.next_index += 1;
         true
+    }
+
+    fn remember_frame(&mut self, index: usize) {
+        if self.cache.get(index).is_some_and(Option::is_none) {
+            if self.raw_cache {
+                self.cache_bytes += self.canvas.len();
+                self.cache[index] = Some(CachedFrame::Raw(self.canvas.clone()));
+            } else {
+                let compressed =
+                    zstd::bulk::compress(&self.canvas, 1).unwrap_or_else(|_| self.canvas.clone());
+                if self.cache_bytes + compressed.len() <= CACHE_BUDGET {
+                    self.cache_bytes += compressed.len();
+                    self.cache[index] = Some(CachedFrame::Zstd(compressed));
+                }
+            }
+        }
+
+        if self.cache.get(index).is_some_and(Option::is_some) {
+            self.scratch_index = None;
+        } else {
+            self.scratch.copy_from_slice(&self.canvas);
+            self.scratch_index = Some(index);
+        }
     }
 
     /// ensure `index` is decoded, advancing the streaming decoder as needed.
@@ -378,6 +392,7 @@ impl AnimatedImage {
                 // last decoded frame, which is better than nothing.
                 return &self.canvas;
             }
+            _ if self.scratch_index == Some(index) => return &self.scratch,
             _ => {}
         }
         &self.canvas
@@ -399,6 +414,10 @@ impl AnimatedImage {
                 .decompress_to_buffer(compressed, out)
                 .map(|used| used == out.len())
                 .unwrap_or(false),
+            _ if self.scratch_index == Some(index) => {
+                out.copy_from_slice(&self.scratch);
+                true
+            }
             _ => false,
         }
     }
@@ -659,6 +678,7 @@ mod tests {
             next_index: 0,
             canvas: vec![0; 4],
             scratch: vec![0; 4],
+            scratch_index: None,
             decompressor: zstd::bulk::Decompressor::new().unwrap(),
             prev_save: Vec::new(),
             opaque: true,
@@ -808,5 +828,34 @@ mod tests {
         anim.cache_bytes = 0;
         anim.restart();
         assert_eq!(anim.frame_at(2), expected_frame.as_slice());
+    }
+
+    #[test]
+    fn opaque_fast_path_caches_frames_when_compressed_budget_allows() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("opaque.gif");
+        std::fs::write(&path, encoded_gif(3)).unwrap();
+        let mut anim = AnimatedImage::decode(&path).unwrap().unwrap();
+        anim.raw_cache = false;
+
+        anim.frame_at(0);
+
+        assert!(anim.cache[0].is_some());
+    }
+
+    #[test]
+    fn direct_upload_decodes_uncached_frame_after_cache_budget_is_full() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("large.gif");
+        std::fs::write(&path, encoded_gif(3)).unwrap();
+        let mut expected = AnimatedImage::decode(&path).unwrap().unwrap();
+        let expected_frame = expected.frame_at(2).to_vec();
+
+        let mut anim = AnimatedImage::decode(&path).unwrap().unwrap();
+        anim.cache_bytes = CACHE_BUDGET;
+        let mut out = vec![0; expected_frame.len()];
+
+        assert!(anim.decompress_into(2, &mut out));
+        assert_eq!(out, expected_frame);
     }
 }

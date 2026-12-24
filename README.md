@@ -1,11 +1,11 @@
 <div align="center">
 
-# wallr
+<img src="assets/logo.png" alt="wallr" width="320">
 
 wallpaper playback for wayland
 
 <p align="center">
-  <a href="https://github.com/programmersd21/wallr"><img src="https://raw.githubusercontent.com/programmersd21/wallr/main/assets/demo.gif" alt="wallr transition demo" width="800"></a>
+  <a href="https://github.com/programmersd21/wallr"><img src="assets/demo.gif" alt="wallr transition demo" width="800"></a>
 </p>
 
 </div>

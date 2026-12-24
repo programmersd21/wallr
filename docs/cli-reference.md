@@ -31,6 +31,9 @@ labels use lowercase text; paths and configuration values keep their spelling.
 | `wallr quit` | stop the daemon |
 | `wallr daemon` | start the daemon in the foreground |
 
+`wallr config set` can repair an invalid config file. wallr saves the original
+as a hidden `.broken-*` backup beside it before writing the repaired config.
+
 client options:
 
 | option | purpose |
@@ -65,8 +68,9 @@ wallr set <path> [options]
 | `--softness <value>` | set wipe-edge softness |
 
 use `-` as the path to read an image from standard input. input is limited to
-256 mib. see the [transition reference](effects-reference.md) for effect names
-and behavior.
+256 mib and cached under `~/.cache/wallr/stdin` so history and restore can use
+it after the command exits. the cache prunes oldest files above 1 gib. see the
+[transition reference](effects-reference.md) for effect names and behavior.
 
 ## daemon
 
@@ -88,7 +92,7 @@ errors. `-c, --config` selects a configuration file; `-h, --help` and
 |:--|:--|
 | `pause` / `resume` | pause or resume gif and video playback |
 | `seek <time>` | seek to seconds, `mm:ss`, or `hh:mm:ss` |
-| `status` | show daemon state |
+| `status` | show daemon state and the latest post-apply hook or theme warning |
 | `info` | show gpu, decoder, and output details |
 | `reload` | reload the running daemon |
 | `blank` / `restore` | blank an output or restore its wallpaper |

@@ -88,7 +88,7 @@ raw-window-handle = "0.6"
 
 # Wayland
 wayland-client = "0.31"
-wayland-protocols = { version = "0.32", features = ["client"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 smithay-client-toolkit = { version = "0.21", default-features = false, features = [
     "calloop",
 ] }

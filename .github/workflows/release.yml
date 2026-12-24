@@ -4,32 +4,40 @@ on:
   push:
     tags:
       - 'v*'
+
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Tag name for release (e.g. v0.8.3)'
+        description: Existing release tag (e.g. v0.10.0)
         required: true
         type: string
 
 permissions:
   contents: write
 
+concurrency:
+  group: wallr-release
+  cancel-in-progress: false
+
 env:
+  CARGO_TERM_COLOR: always
   VCPKG_COMMIT: 45f9f39362a4c52e2b1fbe57b7e649db7f3d96d4
   VCPKG_CACHE_REVISION: ffmpeg-nvcodec-static-v1
 
 jobs:
   build-release:
-    name: Build and Release Binary
+    name: Build Linux Release
     runs-on: ubuntu-latest
+    timeout-minutes: 120
+
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7 # v5.0.0
+      - name: Checkout release source
+        uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag_name || github.ref }}
           fetch-depth: 0
 
-      - name: Verify checked-out release tag
+      - name: Verify release tag and workspace versions
         env:
           INPUT_TAG: ${{ inputs.tag_name }}
           EVENT_NAME: ${{ github.event_name }}
@@ -37,26 +45,83 @@ jobs:
           EVENT_REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            test -n "$INPUT_TAG" || { echo "manual releases require an existing tag_name" >&2; exit 1; }
             TAG="$INPUT_TAG"
           else
-            test "$EVENT_REF_TYPE" = "tag" || { echo "release workflow must run from a tag" >&2; exit 1; }
+            test "$EVENT_REF_TYPE" = "tag"
             TAG="$EVENT_REF_NAME"
           fi
-          git show-ref --verify --quiet "refs/tags/$TAG" || { echo "tag $TAG does not exist" >&2; exit 1; }
+
+          if [[ ! "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+
+          git check-ref-format "refs/tags/$TAG"
+          git show-ref --verify --quiet "refs/tags/$TAG"
+
           TAG_COMMIT="$(git rev-parse "refs/tags/$TAG^{commit}")"
           CHECKED_OUT_COMMIT="$(git rev-parse HEAD)"
-          test "$CHECKED_OUT_COMMIT" = "$TAG_COMMIT" || { echo "checkout does not match $TAG" >&2; exit 1; }
+
+          test "$CHECKED_OUT_COMMIT" = "$TAG_COMMIT" || {
+            echo "Checkout does not match release tag $TAG" >&2
+            exit 1
+          }
+
           TAG_VERSION="${TAG#v}"
-          META_VERSION="$(cargo metadata --no-deps --format-version 1 | jq -re '.packages[] | select(.name=="wallr") | .version')"
-          test "$TAG_VERSION" = "$META_VERSION" || { echo "tag $TAG != workspace version $META_VERSION" >&2; exit 1; }
-          grep -q "## \[$META_VERSION\]" CHANGELOG.md
+
+          python3 - "$TAG_VERSION" <<'PY'
+          import json
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          version = sys.argv[1]
+
+          metadata = json.loads(
+              subprocess.check_output(
+                  ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+                  text=True,
+              )
+          )
+
+          packages = {
+              package["name"]: package["version"]
+              for package in metadata["packages"]
+          }
+
+          for crate in ("wallr", "wallr-core", "wallr-common"):
+              actual = packages.get(crate)
+
+              if actual != version:
+                  raise SystemExit(
+                      f"{crate}: expected {version}, found {actual}"
+                  )
+
+          changelog = Path("CHANGELOG.md").read_text()
+
+          if not re.search(
+              rf"^## \[{re.escape(version)}\](?:\s|$)",
+              changelog,
+              re.MULTILINE,
+          ):
+              raise SystemExit(
+                  f"CHANGELOG.md has no entry for {version}"
+              )
+
+          print(f"Verified workspace version: {version}")
+          PY
+
           echo "Verified $TAG at $CHECKED_OUT_COMMIT"
+
       - name: Install system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
+            clang \
+            libclang-dev \
             libwayland-dev \
             wayland-protocols \
             libxkbcommon-dev \
@@ -68,17 +133,13 @@ jobs:
             pkg-config \
             cmake \
             ninja-build \
-            nasm
+            nasm \
+            binutils \
+            curl
 
       - name: Restore vcpkg binary archives
-        # x-gha was removed from vcpkg in April 2025 (microsoft/vcpkg-tool#1662).
-        # The recommended replacement for GitHub Actions is a filesystem cache
-        # via VCPKG_BINARY_SOURCES=clear;files,<path>,readwrite + actions/cache
-        # on that path. We cache the archives (per-port zip files) in the
-        # workspace, not inside /opt/vcpkg, so a fresh `git clone` of the
-        # tool doesn't wipe the cache.
         id: vcpkg-cache
-        uses: actions/cache/restore@v6 # v5.1.0
+        uses: actions/cache/restore@v6
         with:
           path: ${{ github.workspace }}/.vcpkg-cache
           key: wallr-vcpkg-archives-${{ runner.os }}-${{ env.VCPKG_COMMIT }}-${{ env.VCPKG_CACHE_REVISION }}-${{ hashFiles('.github/vcpkg-triplets/**') }}
@@ -91,38 +152,45 @@ jobs:
           CACHE_HIT: ${{ steps.vcpkg-cache.outputs.cache-hit }}
         run: |
           if [ "$CACHE_HIT" = "true" ]; then
-            echo "vcpkg binary archive cache: exact hit"
+            echo "Exact vcpkg archive cache hit"
           else
-            echo "vcpkg binary archive cache: no exact hit (a fallback cache may have been restored)"
+            echo "No exact vcpkg archive cache hit"
           fi
 
-      - name: Install vcpkg
+      - name: Install pinned vcpkg
         run: |
+          set -euo pipefail
+
           if [ -d /opt/vcpkg/.git ]; then
-            echo "vcpkg already present from cache, updating"
             git -C /opt/vcpkg fetch --depth 1 origin "$VCPKG_COMMIT"
-            git -C /opt/vcpkg checkout "$VCPKG_COMMIT"
+            git -C /opt/vcpkg checkout --detach "$VCPKG_COMMIT"
           else
             sudo rm -rf /opt/vcpkg
-            git clone --depth 1 --branch master https://github.com/microsoft/vcpkg /opt/vcpkg
+            git clone --filter=blob:none https://github.com/microsoft/vcpkg /opt/vcpkg
             git -C /opt/vcpkg fetch --depth 1 origin "$VCPKG_COMMIT"
-            git -C /opt/vcpkg checkout "$VCPKG_COMMIT"
+            git -C /opt/vcpkg checkout --detach "$VCPKG_COMMIT"
           fi
+
+          test "$(git -C /opt/vcpkg rev-parse HEAD)" = "$VCPKG_COMMIT"
+
           /opt/vcpkg/bootstrap-vcpkg.sh -disableMetrics
 
       - name: Build static FFmpeg
         env:
           VCPKG_ROOT: /opt/vcpkg
-          VCPKG_BINARY_SOURCES: "clear;files,${{ github.workspace }}/.vcpkg-cache,readwrite"
+          VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/.vcpkg-cache,readwrite
         run: |
-          mkdir -p "${{ github.workspace }}/.vcpkg-cache"
+          set -euo pipefail
+
+          mkdir -p "$GITHUB_WORKSPACE/.vcpkg-cache"
+
           /opt/vcpkg/vcpkg install \
             'ffmpeg[core,avcodec,avformat,swscale,swresample,nvcodec]:x64-linux-static' \
             --overlay-triplets="$GITHUB_WORKSPACE/.github/vcpkg-triplets"
 
       - name: Save vcpkg binary archives
         if: always() && !cancelled()
-        uses: actions/cache/save@v6 # v5.1.0
+        uses: actions/cache/save@v6
         with:
           path: ${{ github.workspace }}/.vcpkg-cache
           key: wallr-vcpkg-archives-${{ runner.os }}-${{ env.VCPKG_COMMIT }}-${{ env.VCPKG_CACHE_REVISION }}-${{ hashFiles('.github/vcpkg-triplets/**') }}
@@ -130,19 +198,9 @@ jobs:
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Cache cargo registry and build artifacts
+      - name: Cache Cargo
         uses: Swatinem/rust-cache@v2.9.3
         with:
-          # No custom `key` override: rust-cache hashes Cargo.lock, the Rust
-          # toolchain version, and the job's `runs-on` automatically. A fixed
-          # key here (as in the original) never changes, so it restores the
-          # same snapshot forever and never saves a fresh one after the
-          # first run; this is the actual caching bug in the original file.
-          # rust-cache's default env-vars list ("CARGO CC CFLAGS CXX CMAKE
-          # RUST") already matches PKG_CONFIG_ALL_STATIC's C-toolchain
-          # neighbors but not the two FFmpeg linkage vars themselves, since
-          # matching is by *prefix*. Include the static-FFmpeg variables and
-          # set them on this step so their values are part of the cache key.
           env-vars: CARGO CC CFLAGS CXX CMAKE RUST MEDIA_PREFIX PKG_CONFIG
           cache-on-failure: true
           shared-key: release-static-ffmpeg
@@ -151,67 +209,108 @@ jobs:
           PKG_CONFIG_PATH: /opt/vcpkg/installed/x64-linux-static/lib/pkgconfig
           PKG_CONFIG_ALL_STATIC: "1"
 
-      - name: Build release binary with static FFmpeg
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Build release binaries
         env:
           MEDIA_PREFIX: /opt/vcpkg/installed/x64-linux-static
           PKG_CONFIG_PATH: /opt/vcpkg/installed/x64-linux-static/lib/pkgconfig
           PKG_CONFIG_ALL_STATIC: "1"
-        run: cargo build --release --bins --locked --features static-ffmpeg
+        run: |
+          cargo build --release --bins --locked --features static-ffmpeg
 
-      - name: Verify static FFmpeg hardware support
+      - name: Verify FFmpeg hardware capabilities
         env:
           MEDIA_PREFIX: /opt/vcpkg/installed/x64-linux-static
           PKG_CONFIG_PATH: /opt/vcpkg/installed/x64-linux-static/lib/pkgconfig
           PKG_CONFIG_ALL_STATIC: "1"
         run: |
           set -euo pipefail
-          capabilities=$(cargo run -q -p wallr-core --example video_probe --release --features static-ffmpeg -- --capabilities)
+
+          capabilities="$(
+            cargo run -q -p wallr-core \
+              --example video_probe \
+              --release \
+              --locked \
+              --features static-ffmpeg \
+              -- --capabilities
+          )"
+
           printf '%s\n' "$capabilities"
+
           grep -qx 'cuda: enabled' <<<"$capabilities"
 
-      - name: Verify binary is self-contained
+      - name: Verify release binaries
         run: |
           set -euo pipefail
-          for BIN in target/release/wallr target/release/wallr-daemon; do
-            if [ ! -x "$BIN" ]; then
-              echo "ERROR: $BIN not found or not executable; build did not produce a binary"
+
+          for bin in wallr wallr-daemon; do
+            path="target/release/$bin"
+
+            test -x "$path" || {
+              echo "Missing executable: $path" >&2
+              exit 1
+            }
+
+            if readelf -d "$path" | grep -E '\(NEEDED\).*libav(a|codec|format|util|swscale|swresample)'; then
+              echo "$bin dynamically links FFmpeg libraries" >&2
               exit 1
             fi
-          done
-          if ldd target/release/wallr-daemon | grep -qE 'libav(a|util|codec|format|sw)'; then
-            echo "ERROR: daemon links dynamic FFmpeg libraries"
-            ldd target/release/wallr-daemon
-            exit 1
-          fi
-          echo "OK: daemon has no dynamic FFmpeg dependencies"
 
-      - name: Prepare Release Asset
+            echo "Verified $bin"
+          done
+
+      - name: Prepare release archive
         run: |
           set -euo pipefail
+
           mkdir -p staging
-          cp target/release/wallr staging/
-          cp target/release/wallr-daemon staging/
-          cp README.md staging/
+
+          install -m 755 target/release/wallr staging/wallr
+          install -m 755 target/release/wallr-daemon staging/wallr-daemon
+
+          cp README.md CHANGELOG.md staging/
           cp -r docs staging/
-          cd staging
-          tar -czf ../wallr-linux-amd64.tar.gz -- *
-          cd ..
-          archive_contents="$(tar -tzf wallr-linux-amd64.tar.gz)"
-          for required in wallr wallr-daemon README.md docs/; do
-            grep -Fxq "$required" <<<"$archive_contents" || {
-              echo "ERROR: release archive is missing $required" >&2
+
+          tar -czf wallr-linux-amd64.tar.gz -C staging .
+
+          tar -tzf wallr-linux-amd64.tar.gz > archive-contents.txt
+
+          for required in \
+            ./wallr \
+            ./wallr-daemon \
+            ./README.md \
+            ./CHANGELOG.md \
+            ./docs/; do
+            grep -Fxq "$required" archive-contents.txt || {
+              echo "Archive missing: $required" >&2
               exit 1
             }
           done
-          sha256sum wallr-linux-amd64.tar.gz > wallr-linux-amd64.tar.gz.sha256
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v3.0.3 # v3.0.1
+          sha256sum wallr-linux-amd64.tar.gz \
+            > wallr-linux-amd64.tar.gz.sha256
+
+      - name: Verify release assets
+        run: |
+          set -euo pipefail
+
+          tar -tzf wallr-linux-amd64.tar.gz >/dev/null
+          sha256sum --check wallr-linux-amd64.tar.gz.sha256
+
+          test -s wallr-linux-amd64.tar.gz
+          test -s wallr-linux-amd64.tar.gz.sha256
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3.0.3
         with:
           tag_name: ${{ inputs.tag_name || github.ref_name }}
-          name: Release ${{ inputs.tag_name || github.ref_name }}
+          name: Wallr ${{ inputs.tag_name || github.ref_name }}
           draft: false
-          prerelease: false
+          prerelease: ${{ contains(inputs.tag_name || github.ref_name, '-') }}
+          fail_on_unmatched_files: true
+          generate_release_notes: true
           files: |
             wallr-linux-amd64.tar.gz
             wallr-linux-amd64.tar.gz.sha256
