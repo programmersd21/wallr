@@ -504,7 +504,7 @@ impl VideoDecoder {
         })
     }
 
-    fn init_hw_device(hw_accel: HwAccel) -> Option<(*mut ffmpeg::ffi::AVBufferRef, &'static str)> {
+    fn init_hw_device(hw_accel: HwAccel) -> Option<(HwDeviceCtx, &'static str)> {
         // va-api render nodes are enumerated instead of hardcoding
         // renderD128 so multi-gpu systems use the first working node and
         // stay on the same physical gpu as the compositor where possible.
@@ -541,11 +541,11 @@ impl VideoDecoder {
                 tracing::warn!("{} device init failed ({})", hw_accel.name(), ret);
                 return None;
             }
-            Some((device_ctx, type_name))
+            Some((HwDeviceCtx(device_ctx), type_name))
         }
     }
 
-    fn init_vaapi_device() -> Option<(*mut ffmpeg::ffi::AVBufferRef, &'static str)> {
+    fn init_vaapi_device() -> Option<(HwDeviceCtx, &'static str)> {
         let type_name_c = CString::new("vaapi").ok()?;
         // SAFETY: read-only ffmpeg type lookup with a valid c string.
         let hw_type = unsafe { ffmpeg::ffi::av_hwdevice_find_type_by_name(type_name_c.as_ptr()) };
@@ -570,7 +570,7 @@ impl VideoDecoder {
                 if ret < 0 || device_ctx.is_null() {
                     None
                 } else {
-                    Some((device_ctx, "vaapi"))
+                    Some((HwDeviceCtx(device_ctx), "vaapi"))
                 }
             };
             if result.is_some() {
@@ -586,6 +586,8 @@ impl VideoDecoder {
         stream: &ffmpeg::format::stream::Stream,
         hw_accel: HwAccel,
     ) -> Option<(ffmpeg::codec::decoder::Video, HwAccel)> {
+        // RAII: the guard unrefs the device context on every early return
+        // below; ownership moves to the codec context only at assignment.
         let (device_ctx, _) = Self::init_hw_device(hw_accel)?;
 
         let mut context =
@@ -593,10 +595,11 @@ impl VideoDecoder {
 
         let codec = hardware_decoder(stream.parameters().id(), hw_accel)?;
 
-        // SAFETY: device_ctx is a valid ffmpeg allocation; the codec context
-        // unrefs it when dropped.
+        // SAFETY: the raw pointer is a valid ffmpeg allocation whose
+        // ownership transfers to the codec context here; the codec context
+        // unrefs it when dropped, so the guard must not also unref it.
         unsafe {
-            (*context.as_mut_ptr()).hw_device_ctx = device_ctx;
+            (*context.as_mut_ptr()).hw_device_ctx = device_ctx.into_raw();
             // without this callback ffmpeg happily decodes to system memory
             // even with a device attached.
             (*context.as_mut_ptr()).get_format = Some(select_hw_pixel_format);
@@ -1184,6 +1187,31 @@ impl VideoDecoder {
                     "mp4" | "webm" | "mkv" | "mov" | "avi" | "m4v"
                 )
             })
+    }
+}
+
+/// RAII owner for an `AVBufferRef` hardware device context. dropping it
+/// unrefs the context; `into_raw` transfers ownership to the codec context
+/// (which unrefs it when freed) without unref'ing here. this closes the
+/// leak where an early failure between device creation and codec-context
+/// assignment dropped the raw pointer on the floor.
+struct HwDeviceCtx(*mut ffmpeg::ffi::AVBufferRef);
+
+impl HwDeviceCtx {
+    fn into_raw(self) -> *mut ffmpeg::ffi::AVBufferRef {
+        let ptr = self.0;
+        std::mem::forget(self);
+        ptr
+    }
+}
+
+impl Drop for HwDeviceCtx {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is either null or a valid ffmpeg buffer ref owned
+        // solely by this guard; av_buffer_unref handles both and nulls it.
+        unsafe {
+            ffmpeg::ffi::av_buffer_unref(&mut self.0);
+        }
     }
 }
 
@@ -2166,6 +2194,17 @@ fn normalizes_negative_start_pts_without_dropping_frames() {
         pts_to_duration(Some(-64), time_base, 1, &mut origin),
         Some(Duration::from_millis(16))
     );
+}
+
+#[test]
+fn hw_device_ctx_guard_unrefs_on_drop_and_transfers_on_into_raw() {
+    // a null guard must drop cleanly (av_buffer_unref tolerates null),
+    // and into_raw must hand ownership over without unref'ing - the
+    // codec context becomes the owner from that point.
+    let guard = HwDeviceCtx(std::ptr::null_mut());
+    drop(guard);
+    let guard = HwDeviceCtx(std::ptr::null_mut());
+    assert!(guard.into_raw().is_null());
 }
 
 #[test]
