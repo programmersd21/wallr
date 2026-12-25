@@ -280,6 +280,7 @@ impl Renderer {
                 required_features: wgpu::Features::empty(),
                 required_limits,
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                default_queue: wgpu::QueueDescriptor::default(),
                 // wallr is a persistent background process, not a game:
                 // prefer smaller allocations and lower residency over
                 // speculative throughput. Frame pacing remains governed
@@ -612,6 +613,7 @@ impl Renderer {
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
 
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -672,6 +674,7 @@ impl Renderer {
                 format,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let luma = plane_texture(
@@ -707,6 +710,7 @@ impl Renderer {
                 | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let conversion = YuvConversion::new(YuvColorInfo {
             matrix: YuvMatrix::Bt709,
@@ -1253,6 +1257,7 @@ mod tests {
                 format: wgpu::TextureFormat::Rgba8UnormSrgb,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             let view = target.create_view(&wgpu::TextureViewDescriptor::default());
             let pipeline = renderer.get_pipeline(wgpu::TextureFormat::Rgba8UnormSrgb);

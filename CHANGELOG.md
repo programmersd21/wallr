@@ -1,5 +1,29 @@
 # changelog
 
+## [0.11.0] - 2026-12-25
+
+### fixed
+
+- FFmpeg decoder input and output errors now distinguish `EAGAIN`, drained
+  EOF, invalid packet/frame data, and fatal failures. Packets remain owned by
+  the decoder loop while output is drained, and contradictory no-progress
+  states fail with an error instead of retrying forever.
+- loop duration now tracks decoded timestamps even when the configured fps cap
+  skips frames, preventing the loop timeline from ending early.
+- video playback waits for frame and queue changes instead of polling at a
+  fixed 2 ms interval while idle or under backpressure.
+- video startup and recovery wait for the first decoded frame through queue
+  notifications instead of waking every 5 ms.
+- the soak script exits with failure when a required wallpaper or IPC
+  operation fails.
+
+### changed
+
+- removed FFmpeg software-resampling support and its build requirements; Wallr
+  does not use audio resampling.
+- documented current multi-output resource sharing and the limits of sharing
+  video decoders across independently scheduled outputs.
+
 ## [0.10.0] - 2026-12-24
 
 ### changed

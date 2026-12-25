@@ -98,7 +98,7 @@ fi
 # the static triplet comes from the repo's overlay, so the result matches the
 # release workflow's build.
 "$vcpkg_root/vcpkg" install \
-    'ffmpeg[core,avcodec,avformat,swscale,swresample,nvcodec]:x64-linux-static' \
+    'ffmpeg[core,avcodec,avformat,swscale,nvcodec]:x64-linux-static' \
     --overlay-triplets="$root_dir/.github/vcpkg-triplets"
 
 media_prefix="$vcpkg_root/installed/x64-linux-static"

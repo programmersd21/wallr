@@ -36,7 +36,7 @@ dynamic_section=$(readelf -d "$probe" 2>/dev/null) || {
     echo "error: could not inspect video probe dynamic dependencies" >&2
     exit 2
 }
-ffmpeg_libraries=$(grep -oE 'libav[^]]*\.so[^]]*|libsw(scale|resample)[^]]*' <<<"$dynamic_section" \
+ffmpeg_libraries=$(grep -oE 'libav[^]]*\.so[^]]*|libswscale[^]]*' <<<"$dynamic_section" \
     | sort -u || true)
 if [[ -n "$ffmpeg_libraries" ]]; then
     if [[ "$ffmpeg_linkage" == static ]]; then

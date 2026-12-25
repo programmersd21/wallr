@@ -26,7 +26,11 @@ decoded frame data in the worst case. multiple active outputs multiply this
 per-decoder bound. if playback falls behind, stale frames are dropped instead
 of allowing the queue to grow. this budget does not cover ffmpeg internal
 buffers, hardware frame pools, conversion buffers, gpu textures, or per-output
-renderer resources. presentation follows video timestamps.
+renderer resources. presentation follows video timestamps. the decoder sleeps
+on queue changes while paused or under backpressure instead of polling. startup
+and decoder recovery also wait for queue notifications when preparing a frame.
+each output currently has an independent decoder and queue; identical streams
+are not shared between displays.
 `wallpaper.loop_video` controls looping, and `wallpaper.mute` keeps audio
 muted.
 

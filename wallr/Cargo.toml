@@ -49,4 +49,3 @@ tracing-subscriber.workspace = true
 
 # Serialization
 serde_yaml.workspace = true
-

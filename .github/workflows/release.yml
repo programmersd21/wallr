@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: Existing release tag (e.g. v0.10.0)
+        description: Existing release tag (e.g. v0.11.0)
         required: true
         type: string
 
@@ -130,7 +130,6 @@ jobs:
             libavcodec-dev \
             libavformat-dev \
             libavutil-dev \
-            libswresample-dev \
             libswscale-dev \
             libx11-dev \
             libasound2-dev \
@@ -190,7 +189,7 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/.vcpkg-cache"
 
           /opt/vcpkg/vcpkg install \
-            'ffmpeg[core,avcodec,avformat,swscale,swresample,nvcodec]:x64-linux-static' \
+            'ffmpeg[core,avcodec,avformat,swscale,nvcodec]:x64-linux-static' \
             --overlay-triplets="$GITHUB_WORKSPACE/.github/vcpkg-triplets"
 
       - name: Save vcpkg binary archives
@@ -258,7 +257,7 @@ jobs:
               exit 1
             }
 
-            if readelf -d "$path" | grep -E '\(NEEDED\).*libav(a|codec|format|util|swscale|swresample)'; then
+            if readelf -d "$path" | grep -E '\(NEEDED\).*libav(a|codec|format|util|swscale)'; then
               echo "$bin dynamically links FFmpeg libraries" >&2
               exit 1
             fi
@@ -311,7 +310,7 @@ jobs:
         uses: softprops/action-gh-release@v3.0.3
         with:
           tag_name: ${{ inputs.tag_name || github.ref_name }}
-          name: Wallr ${{ inputs.tag_name || github.ref_name }}
+          name: wallr ${{ inputs.tag_name || github.ref_name }}
           draft: false
           prerelease: ${{ contains(inputs.tag_name || github.ref_name, '-') }}
           fail_on_unmatched_files: true

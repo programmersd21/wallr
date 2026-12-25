@@ -68,6 +68,36 @@ video FPS cap for restore after restart.
 rendering resources are reused until output dimensions or media format require
 a change.
 
+## multi-output resource ownership
+
+wallr follows useful skwd-wall v2 principles of daemon-owned lifecycle,
+shared rendering infrastructure, and idle work reduction without adding
+renderer processes. the wgpu instance, adapter, device, pipelines, and shared
+samplers are owned by one daemon renderer and reused by output surfaces.
+Wayland surfaces, presentation state, video textures, and playback schedulers
+remain output-specific.
+
+Reference: [skwd-wall v2](https://github.com/liixini/skwd-wall/tree/v2). Its
+renderer groups outputs with the same video and transition into one multi-
+surface run, while sharing a Vulkan device across groups. See the published
+[multi-output renderer](https://github.com/liixini/skwd-paper/blob/ab6d71d6abaeb0f519003c11ff968c9dc296ed11/crates/paper-vk/src/app/multi.rs).
+
+| area | wallr implementation | current boundary |
+|---|---|---|
+| orchestration | one daemon manages outputs and playback | no separate renderer processes |
+| static images | per-output `wl_shm` buffers | settled static images do not render continuously |
+| video | ffmpeg decoder and wgpu presentation | each output currently owns a decoder and video texture |
+| gpu | shared wgpu device and pipelines | surfaces and video textures stay per output |
+| idle playback | timestamp pacing and bounded frame queues | no cross-compositor visibility or power policy is implemented |
+| output lifecycle | hotplug creates and removes output state | unrelated outputs retain their current state |
+
+Wallr does not yet group identical video outputs. Its single-consumer decoder
+queue and per-output pause/seek controls need a bounded frame fan-out and
+explicit ownership rules before sharing can preserve current behavior. Decode
+therefore remains per output. dma-buf import and zero-copy presentation are
+also unimplemented because wgpu does not provide a portable external-image
+path across the supported backends.
+
 Output transform changes update the surface transform and swap render
 dimensions for quarter turns. Integer scale changes update the buffer scale
 and redraw the wallpaper. When the compositor advertises

@@ -6,7 +6,7 @@ on:
       version:
         description: Workspace version to publish
         required: true
-        default: '0.10.0'
+        default: '0.11.0'
         type: string
 
 permissions:
@@ -51,7 +51,6 @@ jobs:
             libavcodec-dev \
             libavformat-dev \
             libavutil-dev \
-            libswresample-dev \
             libswscale-dev \
             pkg-config \
             curl
