@@ -52,7 +52,7 @@ dynamic_section=$(readelf -d "$wallr_daemon_bin" 2>/dev/null) || {
     echo "error: could not inspect daemon dynamic dependencies" >&2
     exit 2
 }
-ffmpeg_libraries=$(grep -oE 'libav[^]]*\.so[^]]*|libsw(scale|resample)[^]]*' <<<"$dynamic_section" \
+ffmpeg_libraries=$(grep -oE 'libav[^]]*\.so[^]]*|libswscale[^]]*' <<<"$dynamic_section" \
     | awk '{print $1}' | sort -u \
     | awk 'BEGIN { separator = "" } { printf "%s%s", separator, $0; separator = ", " } END { print "" }' || true)
 if [[ -n "$ffmpeg_libraries" ]]; then

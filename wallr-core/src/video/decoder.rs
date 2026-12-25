@@ -3,14 +3,13 @@
 //! feeds a bounded queue of prepared frames to the render thread.
 
 use crate::video::error::{VideoError, VideoResult};
-use crate::video::scheduler::ScheduledFrame;
 use crossbeam_channel::{Receiver, Sender};
 use ffmpeg_next as ffmpeg;
 use std::collections::VecDeque;
 use std::ffi::{CString, c_char};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -90,6 +89,27 @@ impl DecoderState {
 
 /// minimum frames a decode probe must produce before it counts as usable.
 pub const PROBE_MIN_FRAMES: u64 = 30;
+
+#[derive(Debug)]
+enum ReceiveError {
+    NeedInput,
+    Drained,
+    Recoverable(ffmpeg::Error),
+    Fatal(ffmpeg::Error),
+}
+
+fn classify_receive_error(error: ffmpeg::Error, flushing_eof: bool) -> ReceiveError {
+    match error {
+        ffmpeg::Error::Other { errno } if errno == ffmpeg::error::EAGAIN => ReceiveError::NeedInput,
+        ffmpeg::Error::Eof if flushing_eof => ReceiveError::Drained,
+        error @ ffmpeg::Error::InvalidData => ReceiveError::Recoverable(error),
+        error => ReceiveError::Fatal(error),
+    }
+}
+
+fn is_again(error: &ffmpeg::Error) -> bool {
+    matches!(error, ffmpeg::Error::Other { errno } if *errno == ffmpeg::error::EAGAIN)
+}
 
 /// whether a decode probe run should be reported as successful.
 ///
@@ -223,14 +243,6 @@ pub struct VideoFrame {
     pub index: u64,
 }
 
-impl VideoFrame {
-    /// move-only conversion into the scheduler representation. no frame
-    /// bytes are cloned: ownership of the decoded planes transfers.
-    pub fn into_scheduled(self) -> ScheduledFrame {
-        ScheduledFrame::new(self.data, self.width, self.height, self.pts, self.index)
-    }
-}
-
 /// snapshot of decoder status for the `info` command.
 #[derive(Debug, Clone)]
 pub struct DecoderInfo {
@@ -281,12 +293,120 @@ enum DecoderControl {
     SetLoopVideo(bool),
 }
 
+pub(crate) struct VideoFrameQueue {
+    state: Mutex<FrameQueueState>,
+    ready: Condvar,
+    pause_requested: Arc<AtomicBool>,
+    stop_requested: Arc<AtomicBool>,
+}
+
+struct FrameQueueState {
+    frames: VecDeque<VideoFrame>,
+    revision: u64,
+}
+
+impl VideoFrameQueue {
+    fn new(
+        capacity: usize,
+        pause_requested: Arc<AtomicBool>,
+        stop_requested: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            state: Mutex::new(FrameQueueState {
+                frames: VecDeque::with_capacity(capacity),
+                revision: 0,
+            }),
+            ready: Condvar::new(),
+            pause_requested,
+            stop_requested,
+        }
+    }
+
+    pub(crate) fn wait_for_frame(&self, timeout: Duration) -> bool {
+        let Ok(state) = self.state.lock() else {
+            return false;
+        };
+        if !state.frames.is_empty() {
+            return true;
+        }
+        let revision = state.revision;
+        let Ok((state, _)) = self.ready.wait_timeout_while(state, timeout, |state| {
+            state.frames.is_empty()
+                && state.revision == revision
+                && !self.stop_requested.load(Ordering::Acquire)
+        }) else {
+            return false;
+        };
+        !state.frames.is_empty()
+    }
+
+    fn wait_while(&self, should_wait: impl Fn(&FrameQueueState) -> bool) {
+        let Ok(state) = self.state.lock() else {
+            return;
+        };
+        let revision = state.revision;
+        drop(self.ready.wait_while(state, |state| {
+            state.revision == revision && should_wait(state)
+        }));
+    }
+
+    pub(crate) fn wait_until_resumed(&self) {
+        self.wait_while(|_| {
+            self.pause_requested.load(Ordering::Acquire)
+                && !self.stop_requested.load(Ordering::Acquire)
+        });
+    }
+
+    fn clear(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.frames.clear();
+            state.revision = state.revision.wrapping_add(1);
+        }
+        self.ready.notify_all();
+    }
+
+    fn pop_front(&self) -> Option<VideoFrame> {
+        let mut state = self.state.lock().ok()?;
+        let frame = state.frames.pop_front();
+        if frame.is_some() {
+            state.revision = state.revision.wrapping_add(1);
+            self.ready.notify_all();
+        }
+        frame
+    }
+
+    fn push_bounded(
+        &self,
+        frame: VideoFrame,
+        max_frames: usize,
+        max_bytes: usize,
+    ) -> VideoResult<usize> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| VideoError::ChannelDisconnected)?;
+        let result = push_bounded_video_frame(&mut state.frames, frame, max_frames, max_bytes);
+        if result.is_ok() {
+            state.revision = state.revision.wrapping_add(1);
+            self.ready.notify_all();
+        }
+        result
+    }
+
+    fn notify(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.revision = state.revision.wrapping_add(1);
+        }
+        self.ready.notify_all();
+    }
+}
+
 /// owns the decode thread and the shared state it talks through: atomics for
 /// flags, a mutexed queue for frame bytes. dropping it stops and joins the
 /// thread.
 pub struct VideoDecoder {
     metadata: VideoMetadata,
-    frame_queue: Arc<Mutex<VecDeque<VideoFrame>>>,
+    frame_queue: Arc<VideoFrameQueue>,
     dropped_frames: Arc<AtomicU64>,
     control_tx: Sender<DecoderControl>,
     stop_flag: Arc<AtomicBool>,
@@ -397,7 +517,6 @@ impl VideoDecoder {
         // pending frame in `VideoPlayback`. stale frames are dropped by the
         // scheduler rather than preserved. all transfers are moves.
         let preload = preload_frames.clamp(1, 3);
-        let frame_queue = Arc::new(Mutex::new(VecDeque::with_capacity(preload)));
         let dropped_frames = Arc::new(AtomicU64::new(0));
         let (control_tx, control_rx) = crossbeam_channel::unbounded();
 
@@ -405,6 +524,11 @@ impl VideoDecoder {
         let stop_flag_clone = stop_flag.clone();
         let pause_requested = Arc::new(AtomicBool::new(false));
         let pause_requested_clone = pause_requested.clone();
+        let frame_queue = Arc::new(VideoFrameQueue::new(
+            preload,
+            pause_requested.clone(),
+            stop_flag.clone(),
+        ));
         let seek_epoch = Arc::new(AtomicU64::new(0));
         let seek_epoch_clone = seek_epoch.clone();
         let hw_in_use = Arc::new(AtomicU8::new(0));
@@ -416,6 +540,7 @@ impl VideoDecoder {
         let max_output_fps = Arc::new(AtomicU32::new(0));
         let max_output_fps_clone = max_output_fps.clone();
         let frame_queue_clone = frame_queue.clone();
+        let frame_queue_exit = frame_queue.clone();
         let dropped_frames_clone = dropped_frames.clone();
 
         let decode_thread = thread::Builder::new()
@@ -448,6 +573,7 @@ impl VideoDecoder {
                 tracing::info!("Decode thread exited (backend: {})", used.name());
                 // update again on exit in case it wasn't set during init
                 hw_in_use_clone.store(used.code(), Ordering::Relaxed);
+                frame_queue_exit.notify();
             })
             .map_err(|e| VideoError::SoftwareDecoderInit(e.into()))?;
 
@@ -722,7 +848,7 @@ impl VideoDecoder {
     fn decode_loop(
         path: std::path::PathBuf,
         hw_accel: HwAccel,
-        frame_queue: Arc<Mutex<VecDeque<VideoFrame>>>,
+        frame_queue: Arc<VideoFrameQueue>,
         frame_capacity: usize,
         dropped_frames: Arc<AtomicU64>,
         control_rx: Receiver<DecoderControl>,
@@ -800,6 +926,7 @@ impl VideoDecoder {
         let mut frame_index = 0u64;
         let mut pts_origin: Option<f64> = stream_start;
         let mut last_output_pts = None;
+        let mut last_decoded_pts = None;
         let mut last_good_position = Duration::ZERO;
         let mut hardware_frame_seen = false;
         let mut hw_transfer_failures = 0;
@@ -814,7 +941,7 @@ impl VideoDecoder {
         let mut loop_video = loop_video;
         let mut loop_offset = Duration::ZERO;
         let mut pts_base = Duration::ZERO;
-        let mut last_frame_interval: Option<Duration> = None;
+        let mut last_decoded_interval: Option<Duration> = None;
         // a packet demuxed but not yet sent to the decoder. pausing or
         // breaking out for a seek must never lose it (seek drops it on
         // purpose: the position changes).
@@ -822,6 +949,9 @@ impl VideoDecoder {
         // true between packet EOF (`send_eof` called) and the decoder
         // draining empty.
         let mut flushing_eof = false;
+        let mut eof_sent = false;
+        let mut eof_send_blocked = false;
+        let mut packet_send_blocked = false;
         // non-looping EOF reached and drained; parked until seek/stop.
         let mut ended = false;
 
@@ -850,6 +980,9 @@ impl VideoDecoder {
                 }
                 held_packet = None;
                 flushing_eof = false;
+                eof_sent = false;
+                eof_send_blocked = false;
+                packet_send_blocked = false;
                 ended = false;
                 match Self::apply_seek(&mut ictx, &mut decoder, ts) {
                     Ok(()) => {
@@ -864,13 +997,13 @@ impl VideoDecoder {
                         }
                         last_good_position = ts;
                         last_output_pts = None;
+                        last_decoded_pts = None;
+                        last_decoded_interval = None;
                         loop_offset = Duration::ZERO;
                         pts_base = ts;
                         frame_index = 0;
                         // frames queued before the seek are from the old position.
-                        if let Ok(mut queue) = frame_queue.lock() {
-                            queue.clear();
-                        }
+                        frame_queue.clear();
                         let _ = ack.send((epoch, None));
                     }
                     Err(err) => {
@@ -880,12 +1013,12 @@ impl VideoDecoder {
                         // longer trustworthy.
                         if Self::apply_seek(&mut ictx, &mut decoder, last_good_position).is_ok() {
                             last_output_pts = None;
+                            last_decoded_pts = None;
+                            last_decoded_interval = None;
                             loop_offset = Duration::ZERO;
                             pts_base = last_good_position;
                             frame_index = 0;
-                            if let Ok(mut queue) = frame_queue.lock() {
-                                queue.clear();
-                            }
+                            frame_queue.clear();
                             let _ = ack.send((epoch, Some(err)));
                         } else {
                             decoder_state.store(DecoderState::Failed.code(), Ordering::Release);
@@ -906,8 +1039,12 @@ impl VideoDecoder {
             }
 
             if paused {
-                // nap instead of spinning; pause is checked again next round.
-                thread::sleep(Duration::from_millis(10));
+                let epoch = seek_epoch.load(Ordering::Acquire);
+                frame_queue.wait_while(|_| {
+                    pause_requested.load(Ordering::Acquire)
+                        && !stop_flag.load(Ordering::Acquire)
+                        && seek_epoch.load(Ordering::Acquire) == epoch
+                });
                 continue;
             }
 
@@ -953,17 +1090,42 @@ impl VideoDecoder {
                                 // decoding. previously a single send_packet
                                 // error terminated the thread, silently
                                 // freezing the video forever.
-                                if let Err(e) = decoder.send_packet(&packet) {
-                                    tracing::warn!("video packet skipped: {e}");
-                                    continue 'feed;
+                                if let Err(error) = decoder.send_packet(&packet) {
+                                    if is_again(&error) {
+                                        // FFmpeg requires receive_frame to
+                                        // make progress before this packet is
+                                        // retried. Keep ownership here.
+                                        held_packet = Some((stream_index, packet));
+                                        packet_send_blocked = true;
+                                    } else if matches!(error, ffmpeg::Error::InvalidData) {
+                                        tracing::warn!("invalid video packet skipped");
+                                        continue 'feed;
+                                    } else {
+                                        return Err(VideoError::DecodeFailed(anyhow::anyhow!(
+                                            "failed to submit video packet: {error}"
+                                        )));
+                                    }
+                                } else {
+                                    packet_send_blocked = false;
                                 }
                             }
                         }
                         None => {
-                            // packet EOF: flush the decoder; delayed frames
-                            // are received through the normal path below.
-                            let _ = decoder.send_eof();
+                            // packet EOF: send EOF below, then receive every
+                            // delayed frame before deciding the stream drained.
                             flushing_eof = true;
+                        }
+                    }
+                }
+
+                if flushing_eof && !eof_sent {
+                    match decoder.send_eof() {
+                        Ok(()) | Err(ffmpeg::Error::Eof) => eof_sent = true,
+                        Err(error) if is_again(&error) => eof_send_blocked = true,
+                        Err(error) => {
+                            return Err(VideoError::DecodeFailed(anyhow::anyhow!(
+                                "failed to submit decoder EOF: {error}"
+                            )));
                         }
                     }
                 }
@@ -974,44 +1136,76 @@ impl VideoDecoder {
                     if stop_flag.load(Ordering::Relaxed) {
                         break 'outer;
                     }
-                    if decoder.receive_frame(&mut decoded_frame).is_err() {
-                        // need another packet, or fully drained at EOF.
-                        break;
+                    if let Err(error) = decoder.receive_frame(&mut decoded_frame) {
+                        match classify_receive_error(error, flushing_eof) {
+                            ReceiveError::NeedInput if packet_send_blocked => {
+                                return Err(VideoError::DecodeFailed(anyhow::anyhow!(
+                                    "decoder returned EAGAIN from send_packet and receive_frame without progress"
+                                )));
+                            }
+                            ReceiveError::NeedInput if eof_send_blocked => {
+                                return Err(VideoError::DecodeFailed(anyhow::anyhow!(
+                                    "decoder returned EAGAIN from send_eof and receive_frame without progress"
+                                )));
+                            }
+                            ReceiveError::NeedInput if !flushing_eof => break,
+                            ReceiveError::NeedInput if !eof_sent => match decoder.send_eof() {
+                                Ok(()) | Err(ffmpeg::Error::Eof) => eof_sent = true,
+                                Err(error) if is_again(&error) => {
+                                    eof_send_blocked = true;
+                                }
+                                Err(error) => {
+                                    return Err(VideoError::DecodeFailed(anyhow::anyhow!(
+                                        "decoder requested input after packet EOF, but EOF could not be submitted: {error}"
+                                    )));
+                                }
+                            },
+                            ReceiveError::NeedInput => {
+                                return Err(VideoError::DecodeFailed(anyhow::anyhow!(
+                                    "decoder requested input after accepting EOF"
+                                )));
+                            }
+                            ReceiveError::Drained => {
+                                drained_eof = true;
+                                break 'feed;
+                            }
+                            ReceiveError::Recoverable(error) => {
+                                tracing::warn!("decoder skipped invalid frame data: {error}");
+                                break;
+                            }
+                            ReceiveError::Fatal(error) => {
+                                return Err(VideoError::DecodeFailed(anyhow::anyhow!(error)));
+                            }
+                        }
+                        continue;
                     }
 
-                    // a full queue is backpressure, not a decoder failure.
-                    // do not block forever and do not terminate the decoder.
-                    // the consumer owns presentation timing, so replace the
-                    // oldest queued frame when necessary and keep the newest
-                    // frame available.
-                    let mut interrupted = false;
-                    loop {
-                        if stop_flag.load(Ordering::Relaxed) {
-                            break 'outer;
-                        }
-                        collect_control(&control_rx, &mut pending_seek, &mut loop_video);
-                        paused = pause_requested.load(Ordering::Acquire);
-                        if pending_seek.is_some() {
-                            interrupted = true;
-                            break;
-                        }
-                        let queue_full = frame_queue
-                            .lock()
-                            .map(|queue| queue.len() >= frame_capacity)
-                            .unwrap_or(false);
-                        if !paused && !queue_full {
-                            break;
-                        }
-                        // the queue is intentionally bounded. avoid a 1 ms
-                        // busy-poll when the consumer/gpu is behind or when
-                        // playback is paused; 2 ms still keeps seek/pause
-                        // control responsive while cutting wakeups in half.
-                        thread::sleep(Duration::from_millis(2));
+                    packet_send_blocked = false;
+                    eof_send_blocked = false;
+
+                    if stop_flag.load(Ordering::Relaxed) {
+                        break 'outer;
                     }
-                    if interrupted {
+                    collect_control(&control_rx, &mut pending_seek, &mut loop_video);
+                    paused = pause_requested.load(Ordering::Acquire);
+                    if pending_seek.is_some() {
                         // the seek handler flushes the decoder, so dropping
                         // this in-flight frame is safe.
                         break 'feed;
+                    }
+                    if paused {
+                        let epoch = seek_epoch.load(Ordering::Acquire);
+                        frame_queue.wait_while(|_| {
+                            !stop_flag.load(Ordering::Acquire)
+                                && seek_epoch.load(Ordering::Acquire) == epoch
+                                && pause_requested.load(Ordering::Acquire)
+                        });
+                        if seek_epoch.load(Ordering::Acquire) != epoch {
+                            break 'feed;
+                        }
+                        if stop_flag.load(Ordering::Relaxed) {
+                            break 'outer;
+                        }
                     }
 
                     let pts_duration = match pts_to_duration(
@@ -1027,6 +1221,12 @@ impl VideoDecoder {
                             continue;
                         }
                     };
+                    if let Some(previous) = last_decoded_pts
+                        && pts_duration > previous
+                    {
+                        last_decoded_interval = Some(pts_duration - previous);
+                    }
+                    last_decoded_pts = Some(pts_duration);
                     if !frame_due_for_upload(
                         pts_duration,
                         max_output_fps.load(Ordering::Acquire),
@@ -1087,10 +1287,10 @@ impl VideoDecoder {
                                         scaler_src = None;
                                         pts_base = last_good_position;
                                         last_output_pts = None;
+                                        last_decoded_pts = None;
+                                        last_decoded_interval = None;
                                         frame_index = 0;
-                                        if let Ok(mut queue) = frame_queue.lock() {
-                                            queue.clear();
-                                        }
+                                        frame_queue.clear();
                                         hw_transfer_failures = 0;
                                     }
                                     Err(error) => {
@@ -1142,11 +1342,6 @@ impl VideoDecoder {
                         }
                     };
 
-                    if let Some(previous) = last_output_pts
-                        && pts_duration > previous
-                    {
-                        last_frame_interval = Some(pts_duration - previous);
-                    }
                     let video_frame = VideoFrame {
                         data,
                         width,
@@ -1159,11 +1354,8 @@ impl VideoDecoder {
                     last_output_pts = Some(pts_duration);
                     frame_index = frame_index.wrapping_add(1);
 
-                    if let Ok(mut queue) = frame_queue.lock() {
-                        // a lock failure just means the frame is lost - the
-                        // consumer is gone anyway, so it doesn't matter.
-                        match push_bounded_video_frame(
-                            &mut queue,
+                    {
+                        match frame_queue.push_bounded(
                             video_frame,
                             frame_capacity,
                             MAX_VIDEO_FRAME_QUEUE_BYTES,
@@ -1180,17 +1372,33 @@ impl VideoDecoder {
                             }
                         }
                     }
+
+                    // Keep the decoder close to presentation. The bounded
+                    // queue replaces its oldest frame, then this wait lets
+                    // the renderer consume before decoding further ahead.
+                    let epoch = seek_epoch.load(Ordering::Acquire);
+                    frame_queue.wait_while(|state| {
+                        !stop_flag.load(Ordering::Acquire)
+                            && seek_epoch.load(Ordering::Acquire) == epoch
+                            && (pause_requested.load(Ordering::Acquire)
+                                || state.frames.len() >= frame_capacity)
+                    });
+                    if seek_epoch.load(Ordering::Acquire) != epoch {
+                        break 'feed;
+                    }
+                    if stop_flag.load(Ordering::Relaxed) {
+                        break 'outer;
+                    }
                 }
 
-                if flushing_eof {
-                    drained_eof = true;
-                    break 'feed;
-                }
-                // otherwise the decoder needs another packet: loop the feed.
+                // otherwise the decoder needs another packet or EOF drain
+                // retry: loop the feed.
             }
 
             if drained_eof && !paused {
                 flushing_eof = false;
+                eof_sent = false;
+                eof_send_blocked = false;
                 if loop_video {
                     tracing::debug!("End of stream after {} frames, looping", frame_index);
                     // advance the absolute timeline by this loop's length
@@ -1199,8 +1407,8 @@ impl VideoDecoder {
                     // up with the scheduler's monotonic clock.
                     let effective = effective_loop_duration(
                         known_duration,
-                        last_output_pts,
-                        last_frame_interval.unwrap_or(nominal_interval),
+                        last_decoded_pts,
+                        last_decoded_interval.unwrap_or(nominal_interval),
                     );
                     loop_offset = loop_offset.saturating_add(effective);
                     ictx.seek(0, ..)
@@ -1209,6 +1417,8 @@ impl VideoDecoder {
                     frame_index = 0;
                     pts_base = Duration::ZERO;
                     last_output_pts = None;
+                    last_decoded_pts = None;
+                    last_decoded_interval = None;
                 } else {
                     ended = true;
                     decoder_state.store(DecoderState::Ended.code(), Ordering::Release);
@@ -1256,7 +1466,11 @@ impl VideoDecoder {
     /// pops the oldest prepared frame. none when the queue is empty or its
     /// lock is poisoned (which means the decode thread is gone anyway).
     pub fn next_frame(&self) -> Option<VideoFrame> {
-        self.frame_queue.lock().ok()?.pop_front()
+        self.frame_queue.pop_front()
+    }
+
+    pub(crate) fn wait_for_frame(&self, timeout: Duration) -> bool {
+        self.frame_queue.wait_for_frame(timeout)
     }
 
     pub fn metadata(&self) -> &VideoMetadata {
@@ -1290,12 +1504,14 @@ impl VideoDecoder {
     }
 
     pub fn pause(&self) {
-        // just a flag - the decode thread notices within a few ms and parks.
+        // the queue notification wakes the decoder so it can park promptly.
         self.pause_requested.store(true, Ordering::Release);
+        self.frame_queue.notify();
     }
 
     pub fn resume(&self) {
         self.pause_requested.store(false, Ordering::Release);
+        self.frame_queue.notify();
     }
 
     /// changes loop behaviour on the decode thread without reopening the
@@ -1312,15 +1528,18 @@ impl VideoDecoder {
         self.control_tx
             .send(DecoderControl::Seek((timestamp, epoch, ack_tx)))
             .map_err(|_| VideoError::ChannelDisconnected)?;
+        self.frame_queue.notify();
         wait_for_seek_ack(ack_rx, timestamp, epoch, &self.seek_epoch, SEEK_ACK_TIMEOUT)
     }
 
     /// throws away everything queued. used right after a seek, when the
     /// queued frames belong to the old position.
     pub fn drain(&mut self) {
-        if let Ok(mut queue) = self.frame_queue.lock() {
-            queue.clear();
-        }
+        self.frame_queue.clear();
+    }
+
+    pub(crate) fn frame_queue_handle(&self) -> Arc<VideoFrameQueue> {
+        self.frame_queue.clone()
     }
 
     pub fn dropped_frames(&self) -> u64 {
@@ -1945,6 +2164,7 @@ impl Drop for VideoDecoder {
         // signal, then join: the thread must be gone before the shared state
         // it writes into is dropped.
         self.stop_flag.store(true, Ordering::Relaxed);
+        self.frame_queue.notify();
         let _ = self.control_tx.send(DecoderControl::SetLoopVideo(false));
         if let Some(thread) = self.decode_thread.take() {
             join_decoder_thread(thread, Duration::from_secs(2));
@@ -1983,6 +2203,51 @@ fn wait_for_ended_control(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn receive_errors_distinguish_backpressure_eof_and_failure() {
+        assert!(matches!(
+            classify_receive_error(
+                ffmpeg::Error::Other {
+                    errno: ffmpeg::error::EAGAIN,
+                },
+                false,
+            ),
+            ReceiveError::NeedInput
+        ));
+        assert!(matches!(
+            classify_receive_error(ffmpeg::Error::Eof, true),
+            ReceiveError::Drained
+        ));
+        assert!(matches!(
+            classify_receive_error(ffmpeg::Error::Eof, false),
+            ReceiveError::Fatal(ffmpeg::Error::Eof)
+        ));
+        assert!(matches!(
+            classify_receive_error(ffmpeg::Error::InvalidData, false),
+            ReceiveError::Recoverable(ffmpeg::Error::InvalidData)
+        ));
+        assert!(matches!(
+            classify_receive_error(ffmpeg::Error::External, false),
+            ReceiveError::Fatal(ffmpeg::Error::External)
+        ));
+    }
+
+    #[test]
+    fn loop_duration_uses_last_decoded_pts_when_output_is_fps_limited() {
+        let output_last_pts = Duration::from_millis(1800);
+        let decoded_last_pts = Duration::from_millis(1900);
+        let decoded_interval = Duration::from_millis(100);
+
+        assert_eq!(
+            effective_loop_duration(None, Some(decoded_last_pts), decoded_interval),
+            Duration::from_secs(2)
+        );
+        assert_ne!(
+            effective_loop_duration(None, Some(output_last_pts), decoded_interval),
+            Duration::from_secs(2)
+        );
+    }
 
     #[test]
     fn seek_ack_timeout_invalidates_the_late_request() {
@@ -2083,30 +2348,80 @@ mod tests {
     #[test]
     fn bounded_video_frame_queue_enforces_count_and_bytes() {
         let mut queue = std::collections::VecDeque::new();
-        let frame = |size: usize| VideoFrame {
+        let frame = |size: usize, index: u64| VideoFrame {
             data: VideoFrameData::Rgba(vec![0; size]),
             width: 1,
             height: 1,
             pts: Duration::ZERO,
-            index: 0,
+            index,
         };
 
         assert_eq!(
-            push_bounded_video_frame(&mut queue, frame(4), 2, 10).unwrap(),
+            push_bounded_video_frame(&mut queue, frame(4, 1), 2, 10).unwrap(),
             0
         );
         assert_eq!(
-            push_bounded_video_frame(&mut queue, frame(4), 2, 10).unwrap(),
+            push_bounded_video_frame(&mut queue, frame(4, 2), 2, 10).unwrap(),
             0
         );
         assert_eq!(
-            push_bounded_video_frame(&mut queue, frame(4), 2, 10).unwrap(),
+            push_bounded_video_frame(&mut queue, frame(4, 3), 2, 10).unwrap(),
             1
         );
         assert_eq!(queue.len(), 2);
         assert_eq!(queued_video_frame_bytes(&queue), 8);
+        assert_eq!(queue.front().map(|frame| frame.index), Some(2));
+        assert_eq!(queue.back().map(|frame| frame.index), Some(3));
 
-        assert!(push_bounded_video_frame(&mut queue, frame(11), 2, 10).is_err());
+        assert!(push_bounded_video_frame(&mut queue, frame(11, 4), 2, 10).is_err());
+    }
+
+    #[test]
+    fn frame_queue_wait_wakes_on_decode_and_exits_when_cancelled() {
+        let queue = Arc::new(VideoFrameQueue::new(
+            1,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        ));
+        assert!(!queue.wait_for_frame(Duration::from_millis(1)));
+
+        let producer_queue = queue.clone();
+        let producer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            producer_queue
+                .push_bounded(
+                    VideoFrame {
+                        data: VideoFrameData::Rgba(vec![0]),
+                        width: 1,
+                        height: 1,
+                        pts: Duration::ZERO,
+                        index: 0,
+                    },
+                    1,
+                    1,
+                )
+                .expect("test frame fits");
+        });
+        assert!(queue.wait_for_frame(Duration::from_secs(1)));
+        producer.join().expect("test producer");
+    }
+
+    #[test]
+    fn frame_queue_control_notification_interrupts_indefinite_wait() {
+        let paused = Arc::new(AtomicBool::new(true));
+        let queue = Arc::new(VideoFrameQueue::new(
+            1,
+            paused.clone(),
+            Arc::new(AtomicBool::new(false)),
+        ));
+        let worker_queue = queue.clone();
+        let worker = std::thread::spawn(move || {
+            worker_queue.wait_until_resumed();
+        });
+        std::thread::sleep(Duration::from_millis(5));
+        paused.store(false, Ordering::Release);
+        queue.notify();
+        worker.join().expect("queue waiter");
     }
 
     #[test]

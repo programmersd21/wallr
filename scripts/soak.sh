@@ -85,7 +85,7 @@ daemon_pid() {
 
 sample_process() {
     local pid=$1 stat status rss threads fds cpu
-    [[ -r /proc/$pid/status ]] || { printf 'daemon=missing'; return; }
+    [[ -r /proc/$pid/status ]] || return 1
     status=$(<"/proc/$pid/status")
     rss=$(awk '/^VmRSS:/ {print $2 " KiB"}' <<<"$status")
     threads=$(awk '/^Threads:/ {print $2}' <<<"$status")
@@ -104,6 +104,7 @@ command_wallr() {
 }
 
 log "soak started duration=${duration}s interval=${interval}s media=${#media[@]} binary=$wallr_bin"
+failures=0
 start=$SECONDS
 next_media=0
 cycle=0
@@ -115,13 +116,20 @@ while ((SECONDS - start < duration)); do
         log "set ok file=$file"
     else
         log "ERROR set failed file=$file"
+        failures=$((failures + 1))
     fi
 
     pid=$(daemon_pid)
     if [[ -n $pid ]]; then
-        log "sample $(sample_process "$pid")"
+        if sample=$(sample_process "$pid"); then
+            log "sample $sample"
+        else
+            log "ERROR daemon disappeared while sampling pid=$pid"
+            failures=$((failures + 1))
+        fi
     else
         log 'ERROR wallr-daemon process not found'
+        failures=$((failures + 1))
     fi
 
     if info=$(timeout 10s "$wallr_bin" ipc info 2>&1); then
@@ -132,6 +140,7 @@ while ((SECONDS - start < duration)); do
         done <<<"$info"
     else
         log "ERROR ipc info failed: $info"
+        failures=$((failures + 1))
     fi
 
     if ((cycle > 0 && cycle % 10 == 0)); then
@@ -139,6 +148,7 @@ while ((SECONDS - start < duration)); do
             log 'pause/resume ok'
         else
             log 'ERROR pause/resume failed'
+            failures=$((failures + 1))
         fi
     fi
 
@@ -150,3 +160,7 @@ while ((SECONDS - start < duration)); do
 done
 
 log "soak finished cycles=$cycle elapsed=$((SECONDS - start))s"
+if ((failures > 0)); then
+    log "soak failed: $failures required operation(s) failed"
+    exit 1
+fi

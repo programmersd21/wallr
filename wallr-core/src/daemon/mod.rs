@@ -3508,7 +3508,7 @@ fn play_video(
                 // frames at full speed.
                 last_present = None;
                 paused_last_iteration = true;
-                pacer.wait_until(std::time::Instant::now() + std::time::Duration::from_millis(100));
+                video_playback.wait_until_resumed_in_generation(commit.generation);
                 continue;
             }
             if paused_last_iteration {
@@ -3564,17 +3564,21 @@ fn play_video(
                     }
                 }
             }
-            let wait = if decoder_state == Some(crate::video::DecoderState::Failed) {
-                restart_after.saturating_duration_since(std::time::Instant::now())
-            } else {
-                video_playback
-                    .time_until_next_frame_in_generation(commit.generation)
-                    .unwrap_or(std::time::Duration::from_millis(2))
-            };
             if playback_gen.load(Ordering::SeqCst) != commit.generation {
                 return;
             }
-            pacer.wait_until(std::time::Instant::now() + wait);
+            if decoder_state == Some(crate::video::DecoderState::Failed) {
+                pacer.wait_until(restart_after);
+            } else if let Some(wait) =
+                video_playback.time_until_next_frame_in_generation(commit.generation)
+            {
+                pacer.wait_until(std::time::Instant::now() + wait);
+            } else {
+                let watchdog_wait = stall_timeout
+                    .saturating_sub(last_progress.elapsed())
+                    .min(std::time::Duration::from_secs(1));
+                video_playback.wait_for_frame_in_generation(commit.generation, watchdog_wait);
+            }
             continue;
         }
 
@@ -3871,11 +3875,7 @@ impl Daemon {
 
     pub async fn start(self) -> Result<(), DaemonError> {
         tune_allocator();
-        if !self.config.wallpaper.mute {
-            eprintln!(
-                "wallr: warning: wallpaper.mute=false is not supported; video audio stays muted"
-            );
-        }
+        // wallpaper.mute=false is not supported; video audio stays muted.
         let socket_path = crate::config::expand_path(&self.config.daemon.socket)?;
         // reserve the socket before spending seconds on wayland/gpu setup.
         // the advisory lock plus inode-checked guard prevents concurrent
@@ -4213,11 +4213,7 @@ impl Daemon {
                         let max_fps = clamp_max_fps(fresh.daemon.max_fps);
                         let hw_accel =
                             crate::video::HwAccel::from_config(&fresh.video.hw_decode);
-                        if !fresh.wallpaper.mute {
-                            eprintln!(
-                                "wallr: warning: wallpaper.mute=false is not supported; video audio stays muted"
-                            );
-                        }
+                         // wallpaper.mute=false is not supported; video audio stays muted.
                         {
                             let mut eng = engine.lock().await;
                             eng.config = fresh.clone();

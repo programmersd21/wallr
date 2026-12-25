@@ -4,12 +4,12 @@
 > Latency is command submission time, not measured presentation time.
 > Lower latency, RAM, and CPU values are better.
 
-- Date (UTC): 2026-12-24 15:54:38
+- Date (UTC): 2026-12-25 16:38:48
 - Host: nyx
-- wallr client binary: `/home/programmersd/.cargo/bin/wallr`
-- Benchmark IPC socket: `/run/user/1000/wallr-benchmark-20261224-155438.sock`
-- awww namespace: `wallr-benchmark-20261224-155438`
-- wallr version: wallr 0.10.0
+- wallr client binary: `/home/programmersd/Projects/github/wallr/target/release/wallr`
+- Benchmark IPC socket: `/run/user/1000/wallr-benchmark-20261225-163848.sock`
+- awww namespace: `wallr-benchmark-20261225-163848`
+- wallr version: wallr 0.11.0
 - awww version: awww 0.12.1
 - Wayland display: wayland-1
 - wallr daemon FFmpeg linkage: dynamic (libavcodec.so.63, libavformat.so.63, libavutil.so.61, libswscale.so.10)
@@ -25,21 +25,21 @@
 - **Verdict:** a winner is reported only for the workload actually measured.
 - **Winner:** every step ends with a 🏆 winner line so you can skim the report.
 
-- wallr daemon binary: `/home/programmersd/.cargo/bin/wallr-daemon`
-- wallr daemon target: `/home/programmersd/.cargo/bin/wallr-daemon`
+- wallr daemon binary: `/home/programmersd/Projects/github/wallr/target/release/wallr-daemon`
+- wallr daemon target: `/home/programmersd/Projects/github/wallr/target/release/wallr-daemon`
 ## 📊 Daemon baseline
 
 | Program | RAM (MiB) | CPU | Threads |
 |:--|--:|--:|--:|
-| wallr | 32.3 | 0.0% | 4 |
-| awww | 2.7 | 0.0% | 1 |
+| wallr | 32.4 | 0.0% | 4 |
+| awww | 2.6 | 0.0% | 1 |
 
 | Program | RSS (MiB) | PSS (MiB) | Anonymous (MiB) | Private (MiB) | Non-anonymous RSS (MiB) |
 |:--|--:|--:|--:|--:|--:|
-| wallr | 32.3 | 27.6 | 6.0 | 25.7 | 26.3 |
-| awww | 2.7 | 0.9 | 0.2 | 0.6 | 2.6 |
+| wallr | 32.4 | 24.6 | 6.1 | 21.3 | 26.4 |
+| awww | 2.6 | 0.5 | 0.2 | 0.4 | 2.5 |
 
-> 🏆 Winner (idle baseline RAM): awww: 11.85× leaner than wallr (2.7 MiB vs 32.3 MiB).
+> 🏆 Winner (idle baseline RAM): awww: 12.39× leaner than wallr (2.6 MiB vs 32.4 MiB).
 > ℹ️ CPU sample (idle baseline): wallr 0.0% vs awww 0.0% (one-second process CPU time).
 
 ## ⚡ Hot same-image static latency
@@ -49,10 +49,10 @@ This measures an idempotent request after both daemons already show the image.
 
 | Command | Mean Wall Time [ms] | Change | Factor |
 |:---|---:|---:|:---|
-| `wallr set '/home/programmersd/Projects/github/wallr/samples/image_04.png' --duration 0 --no-theme` | 2.8 ± 3.8 |  |  |
-| `awww img --namespace 'wallr-benchmark-20261224-155438' '/home/programmersd/Projects/github/wallr/samples/image_04.png'` | 22.7 ± 3.2 | +718.2% | (8.2x slower) |
+| `wallr set '/home/programmersd/Projects/github/wallr/samples/image_04.png' --duration 0 --no-theme` | 2.0 ± 1.7 |  |  |
+| `awww img --namespace 'wallr-benchmark-20261225-163848' '/home/programmersd/Projects/github/wallr/samples/image_04.png'` | 17.3 ± 1.9 | +750.0% | (8.5x slower) |
 
-> 🏆 Winner: wallr: 8.11× faster than awww (2.8 ms vs 22.7 ms).
+> 🏆 Winner: wallr: 8.65× faster than awww (2.0 ms vs 17.3 ms).
 
 ## 🚀 Zero-duration static path
 
@@ -62,10 +62,10 @@ wallr uses `wl_shm` when the output has not used the GPU presentation path; othe
 
 | Command | Mean Wall Time [ms] | Change | Factor |
 |:---|---:|---:|:---|
-| `wallr set '/home/programmersd/Projects/github/wallr/samples/image_04.png' --duration 0 --no-theme` | 14.6 ± 2.2 |  |  |
-| `awww img --namespace 'wallr-benchmark-20261224-155438' '/home/programmersd/Projects/github/wallr/samples/image_04.png'` | 22.0 ± 3.2 | +50.9% | (1.5x slower) |
+| `wallr set '/home/programmersd/Projects/github/wallr/samples/image_04.png' --duration 0 --no-theme` | 11.4 ± 0.6 |  |  |
+| `awww img --namespace 'wallr-benchmark-20261225-163848' '/home/programmersd/Projects/github/wallr/samples/image_04.png'` | 17.2 ± 2.0 | +50.8% | (1.5x slower) |
 
-> 🏆 Winner: wallr: 1.51× faster than awww (14.6 ms vs 22.0 ms).
+> 🏆 Winner: wallr: 1.51× faster than awww (11.4 ms vs 17.2 ms).
 
 ## 🔄 Distinct-image switch latency
 
@@ -75,24 +75,24 @@ This measures changing to several different images.
 ### 🖼️ image_04.png
 | Command | Mean Wall Time [ms] | Change | Factor |
 |:---|---:|---:|:---|
-| `wallr set '/home/programmersd/Projects/github/wallr/samples/image_04.png' --duration 0 --no-theme` | 15.9 ± 1.2 |  |  |
-| `awww img --namespace 'wallr-benchmark-20261224-155438' '/home/programmersd/Projects/github/wallr/samples/image_04.png'` | 21.4 ± 3.2 | +34.9% | (1.3x slower) |
+| `wallr set '/home/programmersd/Projects/github/wallr/samples/image_04.png' --duration 0 --no-theme` | 11.5 ± 0.5 |  |  |
+| `awww img --namespace 'wallr-benchmark-20261225-163848' '/home/programmersd/Projects/github/wallr/samples/image_04.png'` | 17.2 ± 1.5 | +49.9% | (1.5x slower) |
 
-> 🏆 Winner: wallr: 1.35× faster than awww (15.9 ms vs 21.4 ms).
+> 🏆 Winner: wallr: 1.50× faster than awww (11.5 ms vs 17.2 ms).
 ### 🖼️ image_05.png
 | Command | Mean Wall Time [ms] | Change | Factor |
 |:---|---:|---:|:---|
-| `wallr set '/home/programmersd/Projects/github/wallr/samples/image_05.png' --duration 0 --no-theme` | 15.3 ± 1.8 |  |  |
-| `awww img --namespace 'wallr-benchmark-20261224-155438' '/home/programmersd/Projects/github/wallr/samples/image_05.png'` | 20.8 ± 4.3 | +36.4% | (1.4x slower) |
+| `wallr set '/home/programmersd/Projects/github/wallr/samples/image_05.png' --duration 0 --no-theme` | 12.5 ± 0.5 |  |  |
+| `awww img --namespace 'wallr-benchmark-20261225-163848' '/home/programmersd/Projects/github/wallr/samples/image_05.png'` | 16.9 ± 1.9 | +35.7% | (1.4x slower) |
 
-> 🏆 Winner: wallr: 1.36× faster than awww (15.3 ms vs 20.8 ms).
+> 🏆 Winner: wallr: 1.35× faster than awww (12.5 ms vs 16.9 ms).
 ### 🖼️ image_06.png
 | Command | Mean Wall Time [ms] | Change | Factor |
 |:---|---:|---:|:---|
-| `wallr set '/home/programmersd/Projects/github/wallr/samples/image_06.png' --duration 0 --no-theme` | 14.3 ± 1.0 |  |  |
-| `awww img --namespace 'wallr-benchmark-20261224-155438' '/home/programmersd/Projects/github/wallr/samples/image_06.png'` | 22.6 ± 2.4 | +58.4% | (1.6x slower) |
+| `wallr set '/home/programmersd/Projects/github/wallr/samples/image_06.png' --duration 0 --no-theme` | 12.0 ± 0.3 |  |  |
+| `awww img --namespace 'wallr-benchmark-20261225-163848' '/home/programmersd/Projects/github/wallr/samples/image_06.png'` | 16.8 ± 2.3 | +40.2% | (1.4x slower) |
 
-> 🏆 Winner: wallr: 1.58× faster than awww (14.3 ms vs 22.6 ms).
+> 🏆 Winner: wallr: 1.40× faster than awww (12.0 ms vs 16.8 ms).
 
 ## 🧘 Post-workload resident state
 
@@ -100,22 +100,22 @@ This shows memory and CPU after all wallpaper changes finish.
 
 | Program | RAM (MiB) | CPU | Threads |
 |:--|--:|--:|--:|
-| wallr | 32.6 | 0.0% | 4 |
-| awww | 2.7 | 0.0% | 1 |
+| wallr | 32.7 | 0.0% | 4 |
+| awww | 2.6 | 0.0% | 1 |
 
 | Program | RSS (MiB) | PSS (MiB) | Anonymous (MiB) | Private (MiB) | Non-anonymous RSS (MiB) |
 |:--|--:|--:|--:|--:|--:|
-| wallr | 32.6 | 27.8 | 6.1 | 25.9 | 26.4 |
-| awww | 2.7 | 0.9 | 0.2 | 0.6 | 2.6 |
+| wallr | 32.7 | 24.6 | 6.2 | 21.6 | 26.6 |
+| awww | 2.6 | 0.5 | 0.2 | 0.4 | 2.5 |
 
 RSS change from the settled baseline after the switching workload:
 
 | Program | RSS change |
 |:--|--:|
-| wallr | +0.2 MiB |
+| wallr | +0.3 MiB |
 | awww | +0.0 MiB |
 
-> 🏆 Winner (post-workload RAM): awww: 11.93× leaner than wallr (2.7 MiB vs 32.6 MiB).
+> 🏆 Winner (post-workload RAM): awww: 12.50× leaner than wallr (2.6 MiB vs 32.7 MiB).
 > ℹ️ CPU sample (post-workload): wallr 0.0% vs awww 0.0% (one-second process CPU time).
 
 ## 🩺 Daemon health

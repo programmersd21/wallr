@@ -108,8 +108,6 @@ impl VideoPlayback {
         let metadata = decoder.metadata().clone();
         validate(&metadata)?;
         let deadline = Instant::now() + first_frame_timeout;
-        // poll instead of blocking: the decoder has no blocking wait api, and
-        // a 5ms nap costs nothing next to decoding a frame.
         let first_frame = loop {
             if let Some(frame) = decoder.next_frame() {
                 break Some(frame);
@@ -123,7 +121,7 @@ impl VideoPlayback {
                 tracing::warn!("Timed out waiting for first video frame");
                 break None;
             }
-            std::thread::sleep(Duration::from_millis(5));
+            decoder.wait_for_frame(deadline.saturating_duration_since(Instant::now()));
         };
 
         Ok(PreparedVideoPlayback {
@@ -262,6 +260,34 @@ impl VideoPlayback {
         self.next_frame_for_generation(Some(generation))
     }
 
+    /// waits for decode progress without polling the frame queue. replacement,
+    /// pause and resume notifications wake the wait so the caller can recheck
+    /// playback state promptly.
+    pub fn wait_for_frame_in_generation(&self, generation: u64, timeout: Duration) -> bool {
+        if self.generation.load(Ordering::Acquire) != generation {
+            return false;
+        }
+        let queue = self
+            .lock_decoder()
+            .as_ref()
+            .map(VideoDecoder::frame_queue_handle);
+        queue.is_some_and(|queue| queue.wait_for_frame(timeout))
+            && self.generation.load(Ordering::Acquire) == generation
+    }
+
+    pub fn wait_until_resumed_in_generation(&self, generation: u64) {
+        if self.generation.load(Ordering::Acquire) != generation {
+            return;
+        }
+        let queue = self
+            .lock_decoder()
+            .as_ref()
+            .map(VideoDecoder::frame_queue_handle);
+        if let Some(queue) = queue {
+            queue.wait_until_resumed();
+        }
+    }
+
     fn next_frame_for_generation(&self, generation: Option<u64>) -> Option<VideoFrame> {
         let mut decoder = self.lock_decoder();
         if generation.is_some_and(|expected| self.generation.load(Ordering::Acquire) != expected) {
@@ -319,7 +345,7 @@ impl VideoPlayback {
                     "decoder restart did not produce a frame"
                 )));
             }
-            std::thread::sleep(Duration::from_millis(5));
+            decoder.wait_for_frame(deadline.saturating_duration_since(Instant::now()));
         };
         if was_paused {
             decoder.pause();
