@@ -16,7 +16,6 @@ use wallr_core::wallpaper::{DiagnosticStatus, WallpaperEngine};
 const MAX_STDIN_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_STDIN_CACHE_BYTES: u64 = 1024 * 1024 * 1024;
 
-
 include!("cli/config.rs");
 include!("cli/output.rs");
 include!("cli/stdin.rs");

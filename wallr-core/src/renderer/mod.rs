@@ -10,7 +10,6 @@ use crate::video::{GpuSelection, VideoFrameData, YuvColorInfo, YuvMatrix, YuvRan
 // 512 MiB for a cpu-side static decode.
 const MAX_STATIC_DECODE_BYTES: u64 = 512 * 1024 * 1024;
 
-
 include!("renderer/device.rs");
 include!("renderer/image_prepare.rs");
 include!("renderer/frame.rs");

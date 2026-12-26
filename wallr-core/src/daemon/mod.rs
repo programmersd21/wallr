@@ -57,7 +57,6 @@ pub enum DaemonError {
     Wallpaper(#[from] crate::wallpaper::WallpaperError),
 }
 
-
 include!("daemon/wayland.rs");
 include!("daemon/playback.rs");
 include!("daemon/targets.rs");
