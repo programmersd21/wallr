@@ -81,6 +81,7 @@ jobs:
             libxkbcommon-dev \
             libegl-dev \
             libgles-dev \
+            ffmpeg \
             libavcodec-dev \
             libavformat-dev \
             libavutil-dev \
@@ -216,6 +217,7 @@ jobs:
                   )
 
           flake = Path("flake.nix").read_text()
+          publish = Path(".github/workflows/publish.yml").read_text()
 
           if not re.search(
               rf'version\s*=\s*"{re.escape(version)}"',
@@ -223,6 +225,14 @@ jobs:
           ):
               raise SystemExit(
                   f"flake.nix must identify version {version}"
+              )
+
+          if not re.search(
+              rf"default:\s*'{re.escape(version)}'",
+              publish,
+          ):
+              raise SystemExit(
+                  f"publish.yml default must identify version {version}"
               )
           PY
 
@@ -247,6 +257,7 @@ jobs:
             libxkbcommon-dev \
             libegl-dev \
             libgles-dev \
+            ffmpeg \
             libavcodec-dev \
             libavformat-dev \
             libavutil-dev \

@@ -81,10 +81,17 @@ wallr validates frame dimensions and memory before allocating. actual resolution
 limits depend on available memory and gpu limits. hardware decoding does not
 remove the need to transfer or render frames in all driver configurations.
 Fractional output scaling uses the compositor's preferred scale when both
-`wp_fractional_scale_v1` and `wp_viewporter` are available; otherwise Wallr
+`wp_fractional_scale_v1` and `wp_viewporter` are available; otherwise wallr
 uses integer output scaling.
 
 if video does not play, first test a still image and run `wallr ipc info`.
 for hardware issues, try `video.hw_decode: software`. source builds need the
 ffmpeg development libraries for dynamic builds. static builds are optional;
 run `scripts/install-static-ffmpeg.sh` to prepare the pinned static toolchain.
+
+
+## FFmpeg compatibility
+
+wallr uses `ffmpeg-next` 9.1.0 and `ffmpeg-sys-next` 9.1.1. The `ffmpeg-next` README still describes compatibility through FFmpeg 8.0, but the v9.1.0 upstream CI matrix builds and tests against FFmpeg 9.0 and 9.1. wallr's own release build pins FFmpeg 9.0.1; the Nix flake lock resolves FFmpeg 9.0.2. FFmpeg 9.1 is covered upstream but is not part of wallr's release build matrix yet.
+
+Use a matching FFmpeg 9.0.x development package for the current release build. The FFmpeg command-line tool is also required by the video integration tests.

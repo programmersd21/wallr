@@ -1,5 +1,27 @@
 # changelog
 
+## [0.12.0] - 2026-12-26
+
+### fixed
+
+- stale theme-worker completions can no longer overwrite status from a newer wallpaper request.
+- scheduler resume accounting now uses the same injected monotonic clock as playback position calculations, with deterministic coverage for repeated pause/resume cycles.
+- video integration fixtures now fail with diagnostics when FFmpeg is unavailable or fixture generation fails instead of silently skipping coverage.
+
+### build
+
+- stable and MSRV CI jobs install the FFmpeg command-line tool required by video integration tests.
+- Nix package checks are enabled so the package build runs the workspace test suite, with the FFmpeg CLI available to integration fixtures.
+- workspace crate and Nix package versions are aligned at 0.12.0.
+
+### changed
+
+- wallpaper benchmark output reports measured latency and resource values without declaring an overall winner. Failed runs do not replace the last successful report.
+
+### documentation
+
+- documented the ffmpeg-next 9.1.0 upstream FFmpeg 9.0/9.1 build matrix, wallr's pinned FFmpeg 9.0 release toolchain, and the FFmpeg CLI requirement for integration tests.
+
 ## [0.11.0] - 2026-12-25
 
 ### fixed
@@ -19,7 +41,7 @@
 
 ### changed
 
-- removed FFmpeg software-resampling support and its build requirements; Wallr
+- removed FFmpeg software-resampling support and its build requirements; wallr
   does not use audio resampling.
 - documented current multi-output resource sharing and the limits of sharing
   video decoders across independently scheduled outputs.

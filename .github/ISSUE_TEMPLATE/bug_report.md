@@ -9,7 +9,7 @@ assignees: ''
 
 **compositor**: (e.g., hyprland, sway, niri)
 
-**wallr version**: (e.g., 0.3.3)
+**wallr version**: (e.g., 0.12.0)
 
 **config**: (paste relevant `config.yaml` snippets)
 
