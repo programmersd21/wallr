@@ -24,8 +24,6 @@
 
 ## [0.11.0] - 2026-12-25
 
-## [0.11.0] - 2026-12-25
-
 ### fixed
 
 - FFmpeg decoder input and output errors now distinguish `EAGAIN`, drained
@@ -43,7 +41,7 @@
 
 ### changed
 
-- removed FFmpeg software-resampling support and its build requirements; Wallr
+- removed FFmpeg software-resampling support and its build requirements; wallr
   does not use audio resampling.
 - documented current multi-output resource sharing and the limits of sharing
   video decoders across independently scheduled outputs.
