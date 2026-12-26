@@ -128,7 +128,9 @@ impl FrameScheduler {
     pub fn resume(&mut self) {
         if self.paused {
             if let Some(pause_start) = self.pause_start.take() {
-                self.pause_duration = self.pause_duration.saturating_add(pause_start.elapsed());
+                self.pause_duration = self
+                    .pause_duration
+                    .saturating_add(self.now().saturating_duration_since(pause_start));
             }
             self.paused = false;
             tracing::debug!("Video resumed at {:?}", self.current_position());
@@ -318,6 +320,42 @@ mod tests {
         assert!(scheduler.seek(Duration::from_secs(7200)).is_ok());
         assert_eq!(scheduler.current_position_abs(), Duration::from_secs(7200));
         assert!(scheduler.should_display(Duration::from_secs(7200)));
+    }
+
+
+    #[test]
+    fn resume_uses_the_injected_clock() {
+        let clock = ManualClock::new();
+        let mut scheduler = clock.scheduler(None);
+
+        clock.advance(Duration::from_millis(40));
+        scheduler.pause();
+        clock.advance(Duration::from_secs(5));
+        scheduler.resume();
+
+        assert_eq!(scheduler.current_position_abs(), Duration::from_millis(40));
+
+        clock.advance(Duration::from_millis(25));
+        assert_eq!(scheduler.current_position_abs(), Duration::from_millis(65));
+    }
+
+    #[test]
+    fn repeated_pause_and_resume_preserve_elapsed_playback_time() {
+        let clock = ManualClock::new();
+        let mut scheduler = clock.scheduler(None);
+
+        clock.advance(Duration::from_millis(10));
+        scheduler.pause();
+        clock.advance(Duration::from_secs(2));
+        scheduler.resume();
+
+        clock.advance(Duration::from_millis(20));
+        scheduler.pause();
+        clock.advance(Duration::from_secs(3));
+        scheduler.resume();
+
+        clock.advance(Duration::from_millis(5));
+        assert_eq!(scheduler.current_position_abs(), Duration::from_millis(35));
     }
 
     #[test]
