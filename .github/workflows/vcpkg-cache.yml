@@ -1,0 +1,106 @@
+name: Warm vcpkg cache
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/vcpkg-triplets/**'
+      - '.github/workflows/release.yml'
+      - '.github/workflows/vcpkg-cache.yml'
+
+  workflow_dispatch:
+
+  schedule:
+    - cron: '23 4 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wallr-vcpkg-cache
+  cancel-in-progress: false
+
+env:
+  VCPKG_COMMIT: 45f9f39362a4c52e2b1fbe57b7e649db7f3d96d4
+  VCPKG_CACHE_REVISION: ffmpeg-nvcodec-static-v1
+
+jobs:
+  warm-linux:
+    name: Warm Linux FFmpeg archives
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            cmake \
+            ninja-build \
+            nasm \
+            yasm \
+            pkg-config \
+            curl \
+            zip \
+            unzip
+
+      - name: Restore vcpkg binary archives
+        id: vcpkg-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ github.workspace }}/.vcpkg-cache
+          key: wallr-vcpkg-archives-${{ runner.os }}-${{ env.VCPKG_COMMIT }}-${{ env.VCPKG_CACHE_REVISION }}-${{ hashFiles('.github/vcpkg-triplets/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            wallr-vcpkg-archives-${{ runner.os }}-${{ env.VCPKG_COMMIT }}-${{ env.VCPKG_CACHE_REVISION }}-${{ hashFiles('.github/vcpkg-triplets/**') }}-
+
+      - name: Report cache state
+        env:
+          CACHE_HIT: ${{ steps.vcpkg-cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          echo "Exact cache hit: ${CACHE_HIT:-false}"
+          mkdir -p "$GITHUB_WORKSPACE/.vcpkg-cache"
+          du -sh "$GITHUB_WORKSPACE/.vcpkg-cache"
+
+      - name: Install pinned vcpkg
+        run: |
+          set -euo pipefail
+
+          if [ -d /opt/vcpkg/.git ]; then
+            git -C /opt/vcpkg fetch --depth 1 origin "$VCPKG_COMMIT"
+            git -C /opt/vcpkg checkout --detach "$VCPKG_COMMIT"
+          else
+            sudo rm -rf /opt/vcpkg
+            git clone --filter=blob:none https://github.com/microsoft/vcpkg /opt/vcpkg
+            git -C /opt/vcpkg fetch --depth 1 origin "$VCPKG_COMMIT"
+            git -C /opt/vcpkg checkout --detach "$VCPKG_COMMIT"
+          fi
+
+          test "$(git -C /opt/vcpkg rev-parse HEAD)" = "$VCPKG_COMMIT"
+          /opt/vcpkg/bootstrap-vcpkg.sh -disableMetrics
+
+      - name: Build or reuse static FFmpeg
+        env:
+          VCPKG_ROOT: /opt/vcpkg
+          VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/.vcpkg-cache,readwrite
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/.vcpkg-cache"
+
+          /opt/vcpkg/vcpkg install \
+            'ffmpeg[core,avcodec,avformat,swscale,nvcodec]:x64-linux-static' \
+            --overlay-triplets="$GITHUB_WORKSPACE/.github/vcpkg-triplets"
+
+          du -sh "$GITHUB_WORKSPACE/.vcpkg-cache"
+
+      - name: Save vcpkg binary archives
+        if: success()
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ github.workspace }}/.vcpkg-cache
+          key: wallr-vcpkg-archives-${{ runner.os }}-${{ env.VCPKG_COMMIT }}-${{ env.VCPKG_CACHE_REVISION }}-${{ hashFiles('.github/vcpkg-triplets/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
