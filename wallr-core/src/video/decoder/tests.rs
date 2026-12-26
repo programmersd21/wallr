@@ -812,12 +812,56 @@ fn normalizes_negative_start_pts_without_dropping_frames() {
     let time_base = ffmpeg::Rational(1, 1000);
     let mut origin = None;
     assert_eq!(
-        pts_to_duration(Some(-80), time_base, Duration::ZERO, 0, &mut origin),
+        pts_to_duration(
+            Some(-80),
+            time_base,
+            Duration::from_millis(33),
+            Duration::ZERO,
+            0,
+            &mut origin,
+        ),
         Some(Duration::ZERO)
     );
     assert_eq!(
-        pts_to_duration(Some(-64), time_base, Duration::ZERO, 1, &mut origin),
+        pts_to_duration(
+            Some(-64),
+            time_base,
+            Duration::from_millis(33),
+            Duration::ZERO,
+            1,
+            &mut origin,
+        ),
         Some(Duration::from_millis(16))
+    );
+}
+
+
+#[test]
+fn missing_pts_uses_the_stream_nominal_frame_interval() {
+    let time_base = ffmpeg::Rational(1, 1000);
+    let mut origin = None;
+
+    assert_eq!(
+        pts_to_duration(
+            None,
+            time_base,
+            Duration::from_millis(100),
+            Duration::from_secs(5),
+            30,
+            &mut origin,
+        ),
+        Some(Duration::from_secs(8))
+    );
+    assert_eq!(
+        pts_to_duration(
+            None,
+            time_base,
+            Duration::from_micros(16_667),
+            Duration::ZERO,
+            30,
+            &mut origin,
+        ),
+        Some(Duration::from_millis(500))
     );
 }
 

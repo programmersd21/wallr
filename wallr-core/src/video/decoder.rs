@@ -1211,6 +1211,7 @@ impl VideoDecoder {
                     let pts_duration = match pts_to_duration(
                         decoded_frame.timestamp(),
                         time_base,
+                        nominal_interval,
                         pts_base,
                         frame_index,
                         &mut pts_origin,
@@ -1830,6 +1831,7 @@ fn duration_from_seconds(seconds: f64) -> VideoResult<Duration> {
 fn pts_to_duration(
     timestamp: Option<i64>,
     time_base: ffmpeg::Rational,
+    nominal_interval: Duration,
     fallback_base: Duration,
     frame_index: u64,
     pts_origin: &mut Option<f64>,
@@ -1837,13 +1839,13 @@ fn pts_to_duration(
     let pts = match timestamp {
         Some(pts) => pts,
         None => {
-            // missing pts: fall back to the nominal position of this frame
-            // since the last loop/seek boundary. `fallback_base` is the seek
-            // target (zero after a natural loop), so synthetic pts restart
-            // at each boundary instead of accumulating across loops.
-            return Duration::try_from_secs_f64(frame_index as f64 / 30.0)
-                .ok()
-                .map(|offset| fallback_base.saturating_add(offset));
+            // missing pts: derive the position from the stream's nominal frame
+            // interval, then rebase it at the most recent seek/loop boundary.
+            let offset = Duration::try_from_secs_f64(
+                frame_index as f64 * nominal_interval.as_secs_f64(),
+            )
+            .ok()?;
+            return Some(fallback_base.saturating_add(offset));
         }
     };
     if time_base.numerator() <= 0 || time_base.denominator() <= 0 {
