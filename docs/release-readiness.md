@@ -3,7 +3,7 @@
 status recorded: 2026-12-26  
 repository: `programmersd21/wallr`  
 baseline: `de04fdf67c8eb9d94c9cc4f771404f0f5088d072`  
-current code audit head: `f75ce0f239f951337475f6613a45cd8126cc7775`
+current code audit head: `c19862e4952a655b2c46260a923bf10adcbbd900`
 
 this checklist records what has actually been validated for 0.12.0. a green
 ci run is necessary, but it does not establish compositor, gpu, decoder-driver,
