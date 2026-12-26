@@ -81,7 +81,7 @@ wallr validates frame dimensions and memory before allocating. actual resolution
 limits depend on available memory and gpu limits. hardware decoding does not
 remove the need to transfer or render frames in all driver configurations.
 Fractional output scaling uses the compositor's preferred scale when both
-`wp_fractional_scale_v1` and `wp_viewporter` are available; otherwise Wallr
+`wp_fractional_scale_v1` and `wp_viewporter` are available; otherwise wallr
 uses integer output scaling.
 
 if video does not play, first test a still image and run `wallr ipc info`.
@@ -92,6 +92,6 @@ run `scripts/install-static-ffmpeg.sh` to prepare the pinned static toolchain.
 
 ## FFmpeg compatibility
 
-wallr uses `ffmpeg-next` 9.1.0 for its Rust bindings. That release documents compatibility through FFmpeg 8.0. FFmpeg 9.x is not considered supported until the binding exposes compatible APIs and the decoder, hardware paths and release builds pass the project test matrix.
+wallr uses `ffmpeg-next` 9.1.0 for its Rust bindings. Its documented compatibility range extends through FFmpeg 8.0. FFmpeg 9.x is outside the currently documented binding range and is not supported by this release.
 
-Use an FFmpeg version supported by the binding when building from source. The FFmpeg command-line tool is also required by the video integration tests.
+For source builds, use FFmpeg 8.0 or an earlier version supported by the binding. The FFmpeg command-line tool is also required by the video integration tests.
