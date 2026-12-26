@@ -71,7 +71,7 @@ nix build
 ```
 
 The soak script defaults to 2 hours and samples every 30 seconds. It requires
- a running Wayland daemon and does not create virtual outputs. Multi-output validation requires actual compositor-provided outputs.
+a running Wayland daemon and does not create virtual outputs. Multi-output validation requires actual compositor-provided outputs.
 
 ## Release decision
 
