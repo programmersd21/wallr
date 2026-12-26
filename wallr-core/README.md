@@ -5,7 +5,7 @@ wgpu rendering, animated image and video playback, theme providers, and ipc.
 
 ```toml
 [dependencies]
-wallr-core = "0.11.0"
+wallr-core = "0.12.0"
 ```
 
 the optional `static-ffmpeg` feature enables static ffmpeg linking when the
