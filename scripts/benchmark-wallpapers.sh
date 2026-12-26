@@ -345,7 +345,7 @@ announce_latency_comparison() {
         return 0
     fi
 
-    printf 'Latency: wallr=%s %s, awww=%s %s.\\n' "$wallr_mean" "$unit" "$awww_mean" "$unit"
+    printf 'Latency: wallr=%s %s, awww=%s %s.\n' "$wallr_mean" "$unit" "$awww_mean" "$unit"
 }
 
 announce_resource_comparison() {
@@ -365,7 +365,7 @@ announce_resource_comparison() {
     local wallr_mib awww_mib
     wallr_mib=$(awk -v rss="$wallr_rss" 'BEGIN { printf "%.1f", rss / 1024 }')
     awww_mib=$(awk -v rss="$awww_rss" 'BEGIN { printf "%.1f", rss / 1024 }')
-    printf 'Resources (%s): wallr=%s MiB, awww=%s MiB; CPU wallr=%s%%, awww=%s%%.\\n' \\
+    printf 'Resources (%s): wallr=%s MiB, awww=%s MiB; CPU wallr=%s%%, awww=%s%%.\n' \
         "$context" "$wallr_mib" "$awww_mib" "\${wallr_cpu:-n/a}" "\${awww_cpu:-n/a}"
 }
 
