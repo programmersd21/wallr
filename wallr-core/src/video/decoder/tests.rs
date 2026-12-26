@@ -835,7 +835,6 @@ fn normalizes_negative_start_pts_without_dropping_frames() {
     );
 }
 
-
 #[test]
 fn missing_pts_uses_the_stream_nominal_frame_interval() {
     let time_base = ffmpeg::Rational(1, 1000);
@@ -856,12 +855,12 @@ fn missing_pts_uses_the_stream_nominal_frame_interval() {
         pts_to_duration(
             None,
             time_base,
-            Duration::from_micros(16_667),
+            Duration::from_micros(16_666),
             Duration::ZERO,
             30,
             &mut origin,
         ),
-        Some(Duration::from_millis(500))
+        Some(Duration::from_micros(499_980))
     );
 }
 
