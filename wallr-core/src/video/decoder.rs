@@ -2426,10 +2426,8 @@ mod tests {
 
     #[test]
     fn real_video_seek_lands_near_requested_timestamp() {
-        // needs a real ffmpeg binary; quietly skipped when it's not there.
-        let Some((_temp, path)) = make_test_video() else {
-            return;
-        };
+        // Requires the FFmpeg CLI; CI installs it and fixture failures fail the test.
+        let (_temp, path) = make_test_video().expect("ffmpeg must generate the video fixture");
         let decoder = VideoDecoder::new(&path, HwAccel::Software).expect("decoder");
         assert!(wait_for_frame(&decoder, Duration::from_secs(3)).is_some());
 
@@ -2472,9 +2470,7 @@ mod tests {
         // frame failed conversion and was silently dropped. concatenated
         // raw h264 segments are the reliable way to make one stream whose
         // SPS (and therefore frame size) changes halfway through.
-        let Some((_temp, path)) = make_size_change_video() else {
-            return;
-        };
+        let (_temp, path) = make_size_change_video().expect("ffmpeg must generate the resolution-change fixture");
         let decoder = VideoDecoder::new(&path, HwAccel::Software).expect("decoder");
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let mut saw_old_size = false;
@@ -2498,11 +2494,11 @@ mod tests {
         );
     }
 
-    fn make_size_change_video() -> Option<(tempfile::TempDir, std::path::PathBuf)> {
-        let temp = tempfile::tempdir().ok()?;
-        let seg = |name: &str, size: &str| -> Option<std::path::PathBuf> {
+    fn make_size_change_video() -> anyhow::Result<(tempfile::TempDir, std::path::PathBuf)> {
+        let temp = tempfile::tempdir()?;
+        let seg = |name: &str, size: &str| -> anyhow::Result<std::path::PathBuf> {
             let path = temp.path().join(name);
-            let status = std::process::Command::new("ffmpeg")
+            let output = std::process::Command::new("ffmpeg")
                 .args([
                     "-hide_banner",
                     "-loglevel",
@@ -2520,19 +2516,22 @@ mod tests {
                     "-y",
                 ])
                 .arg(&path)
-                .status()
-                .ok()?;
-            status.success().then_some(path)
+                .output()
+                .map_err(|error| anyhow::anyhow!("failed to execute ffmpeg: {error}"))?;
+            if !output.status.success() {
+                anyhow::bail!("ffmpeg failed to generate {name}: {}", String::from_utf8_lossy(&output.stderr));
+            }
+            Ok(path)
         };
         let first = seg("a.h264", "64x64")?;
         let second = seg("b.h264", "128x64")?;
         let joined = temp.path().join("joined.h264");
-        let mut out = std::fs::File::create(&joined).ok()?;
+        let mut out = std::fs::File::create(&joined)?;
         use std::io::Write;
-        out.write_all(&std::fs::read(&first).ok()?).ok()?;
-        out.write_all(&std::fs::read(&second).ok()?).ok()?;
+        out.write_all(&std::fs::read(&first)?)?;
+        out.write_all(&std::fs::read(&second)?)?;
         drop(out);
-        Some((temp, joined))
+        Ok((temp, joined))
     }
 
     #[test]
@@ -2540,9 +2539,7 @@ mod tests {
         // frames must not wrap back to zero at the loop seam: the decoder
         // adds a loop offset so pts keep increasing across loops (the
         // scheduler's monotonic timeline depends on it).
-        let Some((_temp, path)) = make_test_video() else {
-            return;
-        };
+        let (_temp, path) = make_test_video().expect("ffmpeg must generate the video fixture");
         let decoder = VideoDecoder::new(&path, HwAccel::Software).expect("decoder");
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let mut last_pts = Duration::ZERO;
@@ -2580,9 +2577,7 @@ mod tests {
         // with B-frame reordering the decoder still holds frames at packet
         // EOF. send_eof + drain must deliver every frame of the loop before
         // wrapping (previously the drain discarded them).
-        let Some((_temp, path)) = make_bframe_video() else {
-            return;
-        };
+        let (_temp, path) = make_bframe_video().expect("ffmpeg must generate the B-frame fixture");
         let decoder = VideoDecoder::new(&path, HwAccel::Software).expect("decoder");
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let mut first_loop_frames = 0u64;
@@ -2610,9 +2605,7 @@ mod tests {
     fn pause_resume_does_not_drop_packets() {
         // pausing must not lose the packet that was already demuxed when
         // pause landed: pts must stay contiguous across pause/resume cycles.
-        let Some((_temp, path)) = make_test_video() else {
-            return;
-        };
+        let (_temp, path) = make_test_video().expect("ffmpeg must generate the video fixture");
         let decoder = VideoDecoder::new(&path, HwAccel::Software).expect("decoder");
         let mut pts_list: Vec<Duration> = Vec::new();
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
@@ -2648,9 +2641,7 @@ mod tests {
 
     #[test]
     fn non_looping_decoder_reports_ended() {
-        let Some((_temp, path)) = make_test_video() else {
-            return;
-        };
+        let (_temp, path) = make_test_video().expect("ffmpeg must generate the video fixture");
         let decoder =
             VideoDecoder::with_preload(&path, HwAccel::Software, 2, false).expect("decoder");
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -2688,10 +2679,10 @@ mod tests {
         assert!(worker.join().unwrap());
     }
 
-    fn make_bframe_video() -> Option<(tempfile::TempDir, std::path::PathBuf)> {
-        let temp = tempfile::tempdir().ok()?;
+    fn make_bframe_video() -> anyhow::Result<(tempfile::TempDir, std::path::PathBuf)> {
+        let temp = tempfile::tempdir()?;
         let path = temp.path().join("bframe-test.mp4");
-        let status = std::process::Command::new("ffmpeg")
+        let output = std::process::Command::new("ffmpeg")
             .args([
                 "-hide_banner",
                 "-loglevel",
@@ -2711,19 +2702,19 @@ mod tests {
                 "-y",
             ])
             .arg(&path)
-            .status()
-            .ok()?;
-        if !status.success() {
-            return None;
+            .output()
+            .map_err(|error| anyhow::anyhow!("failed to execute ffmpeg: {error}"))?;
+        if !output.status.success() {
+            anyhow::bail!("ffmpeg failed to generate the B-frame fixture: {}", String::from_utf8_lossy(&output.stderr));
         }
-        Some((temp, path))
+        Ok((temp, path))
     }
 
-    fn make_test_video() -> Option<(tempfile::TempDir, std::path::PathBuf)> {
-        // 2s of testsrc at 10fps, all keyframes so seeks are cheap and exact.
-        let temp = tempfile::tempdir().ok()?;
+
+    fn make_test_video() -> anyhow::Result<(tempfile::TempDir, std::path::PathBuf)> {
+        let temp = tempfile::tempdir()?;
         let path = temp.path().join("seek-test.mp4");
-        let status = std::process::Command::new("ffmpeg")
+        let output = std::process::Command::new("ffmpeg")
             .args([
                 "-hide_banner",
                 "-loglevel",
@@ -2741,13 +2732,14 @@ mod tests {
                 "-y",
             ])
             .arg(&path)
-            .status()
-            .ok()?;
-        if !status.success() {
-            return None;
+            .output()
+            .map_err(|error| anyhow::anyhow!("failed to execute ffmpeg: {error}"))?;
+        if !output.status.success() {
+            anyhow::bail!("ffmpeg failed to generate the video fixture: {}", String::from_utf8_lossy(&output.stderr));
         }
-        Some((temp, path))
+        Ok((temp, path))
     }
+
 
     fn wait_for_frame(decoder: &VideoDecoder, timeout: Duration) -> Option<VideoFrame> {
         let deadline = std::time::Instant::now() + timeout;
