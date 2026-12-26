@@ -3,7 +3,7 @@
 Status recorded: 2026-12-26  
 Repository: `programmersd21/wallr`  
 Baseline: `de04fdf67c8eb9d94c9cc4f771404f0f5088d072`  
-Current audited head: `db3d11d4622b524c73640f28510c4d53bfa662c6`
+Current code audit head: `f75ce0f239f951337475f6613a45cd8126cc7775`
 
 This checklist records what has actually been validated for 0.12.0. A green
 CI run is necessary, but it does not establish compositor, GPU, decoder-driver,
@@ -57,21 +57,21 @@ but this is configuration, not proof that an actual Nix build succeeded.
 - [ ] Test rapid wallpaper replacement and daemon shutdown during active
       playback.
 - [ ] Run the soak test with representative image, GIF, and video media.
-      The default script duration is 2 hours with 30-second sampling. Record the actual duration, compositor, GPU, driver, media, and resource measurements. A 4-hour run is optional for major playback or lifecycle changes, not a routine release requirement.
+      The default script duration is 2 hours with 30-second sampling. Record
+      the compositor, GPU, driver, media, and resource measurements. A 4-hour
+      run is optional for major playback or lifecycle changes, not routine.
 
 Useful commands:
 
 ```sh
 scripts/soak.sh --media /path/to/image.png --media /path/to/animation.gif --media /path/to/video.mp4
-
-# optional extended run for major playback changes
 scripts/soak.sh --duration 14400 --media /path/to/image.png --media /path/to/video.mp4
 nix flake check
 nix build
 ```
 
-The soak script defaults to 2 hours and samples every 30 seconds. It requires a running Wayland daemon and does not create virtual
-outputs. Multi-output validation requires actual compositor-provided outputs.
+The soak script defaults to 2 hours and samples every 30 seconds. It requires
+ a running Wayland daemon and does not create virtual outputs. Multi-output validation requires actual compositor-provided outputs.
 
 ## Release decision
 
