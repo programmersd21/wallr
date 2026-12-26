@@ -442,8 +442,7 @@ fn pause_resume_does_not_drop_packets() {
 #[test]
 fn non_looping_decoder_reports_ended() {
     let (_temp, path) = make_test_video().expect("ffmpeg must generate the video fixture");
-    let decoder =
-        VideoDecoder::with_preload(&path, HwAccel::Software, 2, false).expect("decoder");
+    let decoder = VideoDecoder::with_preload(&path, HwAccel::Software, 2, false).expect("decoder");
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     let mut count = 0u64;
     let mut ended = false;
@@ -544,7 +543,6 @@ fn make_test_video() -> anyhow::Result<(tempfile::TempDir, std::path::PathBuf)> 
     }
     Ok((temp, path))
 }
-
 
 fn wait_for_frame(decoder: &VideoDecoder, timeout: Duration) -> Option<VideoFrame> {
     let deadline = std::time::Instant::now() + timeout;
@@ -809,33 +807,34 @@ fn untrusted_duration_values_never_panic() {
     assert_eq!(duration_from_seconds(0.0).unwrap(), Duration::ZERO);
 }
 
-fn normalizes_negative_start_pts_without_dropping_frames() {
-let time_base = ffmpeg::Rational(1, 1000);
-let mut origin = None;
-assert_eq!(
-    pts_to_duration(Some(-80), time_base, Duration::ZERO, 0, &mut origin),
-    Some(Duration::ZERO)
-);
-assert_eq!(
-    pts_to_duration(Some(-64), time_base, Duration::ZERO, 1, &mut origin),
-    Some(Duration::from_millis(16))
-);
-}
-
 #[test]
-fn hw_device_ctx_guard_unrefs_on_drop_and_transfers_on_into_raw() {
-// a null guard must drop cleanly (av_buffer_unref tolerates null),
-// and into_raw must hand ownership over without unref'ing - the
-// codec context becomes the owner from that point.
-let guard = HwDeviceCtx(std::ptr::null_mut());
-drop(guard);
-let guard = HwDeviceCtx(std::ptr::null_mut());
-assert!(guard.into_raw().is_null());
-}
+    fn normalizes_negative_start_pts_without_dropping_frames() {
+    let time_base = ffmpeg::Rational(1, 1000);
+    let mut origin = None;
+    assert_eq!(
+        pts_to_duration(Some(-80), time_base, Duration::ZERO, 0, &mut origin),
+        Some(Duration::ZERO)
+    );
+    assert_eq!(
+        pts_to_duration(Some(-64), time_base, Duration::ZERO, 1, &mut origin),
+        Some(Duration::from_millis(16))
+    );
+    }
 
-#[test]
-fn accepts_8k_frames_but_rejects_unbounded_allocations() {
-assert!(validate_video_dimensions(7680, 4320).is_ok());
-assert!(validate_video_dimensions(16_384, 16_384).is_err());
-assert!(validate_video_dimensions(20_000, 1).is_err());
-}
+    #[test]
+    fn hw_device_ctx_guard_unrefs_on_drop_and_transfers_on_into_raw() {
+    // a null guard must drop cleanly (av_buffer_unref tolerates null),
+    // and into_raw must hand ownership over without unref'ing - the
+    // codec context becomes the owner from that point.
+    let guard = HwDeviceCtx(std::ptr::null_mut());
+    drop(guard);
+    let guard = HwDeviceCtx(std::ptr::null_mut());
+    assert!(guard.into_raw().is_null());
+    }
+
+    #[test]
+    fn accepts_8k_frames_but_rejects_unbounded_allocations() {
+    assert!(validate_video_dimensions(7680, 4320).is_ok());
+    assert!(validate_video_dimensions(16_384, 16_384).is_err());
+    assert!(validate_video_dimensions(20_000, 1).is_err());
+    }
