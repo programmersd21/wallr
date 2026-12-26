@@ -27,9 +27,9 @@
       in
       {
         packages = {
-            wallr = pkgs.rustPlatform.buildRustPackage {
-              pname = "wallr";
-              version = "0.12.0";
+          wallr = pkgs.rustPlatform.buildRustPackage {
+            pname = "wallr";
+            version = "0.12.0";
             src = self;
 
             cargoLock.lockFile = ./Cargo.lock;
@@ -47,6 +47,7 @@
               pkgs.wayland
               pkgs.wayland-protocols
               pkgs.ffmpeg
+              pkgs.zstd
             ];
 
             doCheck = true;
