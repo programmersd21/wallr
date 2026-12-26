@@ -1,5 +1,28 @@
 # changelog
 
+## [0.12.0] - 2026-12-26
+
+### fixed
+
+- scheduler resume accounting now uses the same injected monotonic clock as playback position calculations, with deterministic coverage for repeated pause/resume cycles.
+- video integration fixtures now fail with diagnostics when FFmpeg is unavailable or fixture generation fails instead of silently skipping coverage.
+
+### build
+
+- stable and MSRV CI jobs install the FFmpeg command-line tool required by video integration tests.
+- Nix package checks are enabled so the package build runs the workspace test suite.
+- workspace crate and Nix package versions are aligned at 0.12.0.
+
+### changed
+
+- wallpaper benchmark output reports measured latency and resource values without declaring an overall winner. Failed runs do not replace the last successful report.
+
+### documentation
+
+- documented the ffmpeg-next 9.1.0 compatibility boundary through FFmpeg 8.0 and the FFmpeg CLI requirement for integration tests.
+
+## [0.11.0] - 2026-12-25
+
 ## [0.11.0] - 2026-12-25
 
 ### fixed
