@@ -6,7 +6,7 @@ usage() {
 usage: scripts/soak.sh --media FILE [--media FILE ...] [options]
 
 options:
-  --duration SEC   total run time (default: 86400)
+  --duration SEC   total run time (default: 7200)
   --interval SEC   sample and command interval (default: 30)
   --fps FPS        optional video frame-rate limit
   --log FILE       output log (default: soak-<timestamp>.log)
@@ -19,7 +19,7 @@ Set WALLR_BIN to choose a local binary.
 EOF
 }
 
-duration=86400
+duration=7200
 interval=30
 log_file="soak-$(date -u +%Y%m%dT%H%M%SZ).log"
 fps=""

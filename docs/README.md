@@ -18,3 +18,5 @@ wallr doctor
 - [static ffmpeg setup](../scripts/install-static-ffmpeg.sh)
 - [architecture](architecture.md)
 - [0.12.0 release readiness](release-readiness.md)
+
+The release soak check defaults to 2 hours; see the readiness checklist for the optional extended run.

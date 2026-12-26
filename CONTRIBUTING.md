@@ -52,11 +52,12 @@ prepare releases on a branch and open a pull request against `main`:
 4. refresh nix inputs with `nix flake update`, review `flake.lock`, and run
    `nix flake check` and `nix build` on linux.
 5. run the build and test checks above and merge the release pull request.
-6. create and push a release tag from the merged release commit using
+6. run the 2-hour runtime soak check with representative image, GIF, and video media in a real Wayland session; use the optional 4-hour run for major playback changes. See [release readiness](docs/release-readiness.md) for the command and remaining platform checks.
+7. create and push a release tag from the merged release commit using
    `v<version>`, using the version being released. the version must match the cargo workspace
    version and have a matching changelog entry; the release workflow verifies
    these and that the checkout matches the tag before building binaries.
-7. dispatch the separate **publish crates** workflow against the same release
+8. dispatch the separate **publish crates** workflow against the same release
    tag and workspace version, for example:
 
    ```sh
