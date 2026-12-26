@@ -18,7 +18,6 @@ use std::time::Duration;
 const MAX_VIDEO_DIMENSION: u32 = 16_384;
 const MAX_DECODED_FRAME_BYTES: u64 = 128 * 1024 * 1024;
 
-
 include!("decoder/types.rs");
 include!("decoder/session.rs");
 include!("decoder/ffmpeg.rs");
