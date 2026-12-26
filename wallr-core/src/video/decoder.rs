@@ -2470,7 +2470,8 @@ mod tests {
         // frame failed conversion and was silently dropped. concatenated
         // raw h264 segments are the reliable way to make one stream whose
         // SPS (and therefore frame size) changes halfway through.
-        let (_temp, path) = make_size_change_video().expect("ffmpeg must generate the resolution-change fixture");
+        let (_temp, path) =
+            make_size_change_video().expect("ffmpeg must generate the resolution-change fixture");
         let decoder = VideoDecoder::new(&path, HwAccel::Software).expect("decoder");
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let mut saw_old_size = false;
@@ -2519,7 +2520,10 @@ mod tests {
                 .output()
                 .map_err(|error| anyhow::anyhow!("failed to execute ffmpeg: {error}"))?;
             if !output.status.success() {
-                anyhow::bail!("ffmpeg failed to generate {name}: {}", String::from_utf8_lossy(&output.stderr));
+                anyhow::bail!(
+                    "ffmpeg failed to generate {name}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
             }
             Ok(path)
         };
@@ -2705,11 +2709,13 @@ mod tests {
             .output()
             .map_err(|error| anyhow::anyhow!("failed to execute ffmpeg: {error}"))?;
         if !output.status.success() {
-            anyhow::bail!("ffmpeg failed to generate the B-frame fixture: {}", String::from_utf8_lossy(&output.stderr));
+            anyhow::bail!(
+                "ffmpeg failed to generate the B-frame fixture: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
         Ok((temp, path))
     }
-
 
     fn make_test_video() -> anyhow::Result<(tempfile::TempDir, std::path::PathBuf)> {
         let temp = tempfile::tempdir()?;
@@ -2735,7 +2741,10 @@ mod tests {
             .output()
             .map_err(|error| anyhow::anyhow!("failed to execute ffmpeg: {error}"))?;
         if !output.status.success() {
-            anyhow::bail!("ffmpeg failed to generate the video fixture: {}", String::from_utf8_lossy(&output.stderr));
+            anyhow::bail!(
+                "ffmpeg failed to generate the video fixture: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
         Ok((temp, path))
     }
