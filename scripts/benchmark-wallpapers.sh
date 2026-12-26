@@ -82,7 +82,9 @@ report_tmp="$report_file.tmp.$$"
 export WALLR_SOCKET="${WALLR_SOCKET:-$XDG_RUNTIME_DIR/wallr-benchmark-$timestamp.sock}"
 awww_namespace="wallr-benchmark-$timestamp"
 wallr_socket_preexisting=0
-[[ -e "$WALLR_SOCKET" ]] && wallr_socket_preexisting=1
+if [[ -e "$WALLR_SOCKET" ]]; then
+    wallr_socket_preexisting=1
+fi
 local_cache_dir=$(mktemp -d "${TMPDIR:-/tmp}/wallr-benchmark-cache.XXXXXX")
 # Do not restore the user's last wallpaper into this daemon. A differently
 # sized saved image can initialize wgpu and contaminate static-path memory data.
