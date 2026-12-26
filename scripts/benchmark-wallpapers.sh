@@ -148,8 +148,8 @@ echo "- **Latency:** time required to submit a wallpaper change."
 echo "- **RAM:** resident memory used by the daemon, shown in MiB."
 echo "- **CPU:** average process CPU use over a one-second sample."
 echo "- **Relative:** how much slower the second command was than wallr."
-echo "- **Verdict:** a winner is reported only for the workload actually measured."
-echo "- **Winner:** every step ends with a 🏆 winner line so you can skim the report."
+
+echo "- **comparison:** every step ends with a  comparison line so you can skim the report."
 echo
 
 images=("$@")
@@ -330,15 +330,15 @@ print_rss_change() {
 }
 
 # win counters are globals: each round updates them and the final summary
-# tallies them, so "overall winner" is rounds won, not a metric average.
+# tallies them, so "overall comparison" is rounds won, not a metric average.
 wallr_round_wins=0
 awww_round_wins=0
 tied_rounds=0
 
-# parse a hyperfine --export-markdown table and print a one-line 🏆 winner.
+# parse a hyperfine --export-markdown table and print a one-line  comparison.
 # expects two data rows (wallr vs awww) with a mean column sharing one unit.
-# prints the winner line and updates the running win counters.
-announce_latency_winner() {
+# prints the comparison line and updates the running win counters.
+announce_latency_comparison() {
     local table=$1
     local wallr_mean="" awww_mean="" unit="ms"
 
@@ -353,7 +353,7 @@ announce_latency_winner() {
     awww_mean=$(awk -F'|' '$2 ~ /awww/ {print $3; exit}' "$table" | awk '{print $1}')
 
     if [[ -z "$wallr_mean" || -z "$awww_mean" ]]; then
-        echo "> ⚠️ Winner: could not be determined from this run."
+        echo "> comparison: could not be determined from this run."
         return 0
     fi
 
@@ -363,20 +363,20 @@ announce_latency_winner() {
 
     if [[ "$wallr_mean" == "$awww_mean" ]]; then
         tied_rounds=$((tied_rounds + 1))
-        echo "> 🤝 Winner: tie; wallr and awww both averaged ${wallr_mean} ${unit}."
+        echo "> comparison: tie; wallr and awww both averaged ${wallr_mean} ${unit}."
     elif [[ "$faster" == "wallr" ]]; then
         wallr_round_wins=$((wallr_round_wins + 1))
-        echo "> 🏆 Winner: wallr: ${ratio}× faster than awww (${wallr_mean} ${unit} vs ${awww_mean} ${unit})."
+        echo "> comparison: wallr: ${ratio}x faster than awww (${wallr_mean} ${unit} vs ${awww_mean} ${unit})."
     else
         awww_round_wins=$((awww_round_wins + 1))
-        echo "> 🏆 Winner: awww: ${ratio}× faster than wallr (${awww_mean} ${unit} vs ${wallr_mean} ${unit})."
+        echo "> comparison: awww: ${ratio}x faster than wallr (${awww_mean} ${unit} vs ${wallr_mean} ${unit})."
     fi
 }
 
-# compare current rss of both daemons and print a one-line 🏆 winner, plus the
+# compare current rss of both daemons and print a one-line  comparison, plus the
 # cpu sample it was taken next to.
 # args: human-readable context label (e.g. "idle baseline")
-announce_resource_winner() {
+announce_resource_comparison() {
     local context=$1 wallr_cpu=$2 awww_cpu=$3
     local wallr_rss awww_rss
     wallr_rss=$(ps -o rss= -p "$wallr_pid" 2>/dev/null || true)
@@ -385,7 +385,7 @@ announce_resource_winner() {
     awww_rss=${awww_rss// /}
 
     if [[ ! "$wallr_rss" =~ ^[0-9]+$ || ! "$awww_rss" =~ ^[0-9]+$ ]]; then
-        echo "> ⚠️ Winner ($context RAM): could not be determined."
+        echo "> comparison ($context RAM): could not be determined."
         return 0
     fi
 
@@ -398,15 +398,15 @@ announce_resource_winner() {
 
     if ((wallr_rss == awww_rss)); then
         tied_rounds=$((tied_rounds + 1))
-        echo "> 🤝 Winner ($context RAM): tie; both use ${wallr_mib} MiB."
+        echo "> comparison ($context RAM): tie; both use ${wallr_mib} MiB."
     elif ((wallr_rss < awww_rss)); then
         wallr_round_wins=$((wallr_round_wins + 1))
-        echo "> 🏆 Winner ($context RAM): wallr: ${ratio}× leaner than awww (${wallr_mib} MiB vs ${awww_mib} MiB)."
+        echo "> comparison ($context RAM): wallr: ${ratio}x leaner than awww (${wallr_mib} MiB vs ${awww_mib} MiB)."
     else
         awww_round_wins=$((awww_round_wins + 1))
-        echo "> 🏆 Winner ($context RAM): awww: ${ratio}× leaner than wallr (${awww_mib} MiB vs ${wallr_mib} MiB)."
+        echo "> comparison ($context RAM): awww: ${ratio}x leaner than wallr (${awww_mib} MiB vs ${wallr_mib} MiB)."
     fi
-    echo "> ℹ️ CPU sample ($context): wallr ${wallr_cpu}% vs awww ${awww_cpu}% (one-second process CPU time)."
+    echo "> CPU sample ($context): wallr ${wallr_cpu}% vs awww ${awww_cpu}% (one-second process CPU time)."
 }
 
 # runs one hyperfine comparison: `prepare` before every run, then each command
@@ -422,11 +422,11 @@ run_table() {
     # hide the absolute path of the binary in the report - it differs per machine.
     sed "s|$wallr_bin|wallr|g" "$table"
     echo
-    announce_latency_winner "$table"
+    announce_latency_comparison "$table"
     rm -f "$table"
 }
 
-echo "## 📊 Daemon baseline"
+echo "## Daemon baseline"
 echo
 # cpu first (it sleeps a second), then memory - both before any workload.
 sample_cpu_usage
@@ -437,16 +437,16 @@ process_row awww "$awww_pid" "$awww_cpu"
 echo
 print_memory_table
 echo
-announce_resource_winner "idle baseline" "$wallr_cpu" "$awww_cpu"
+announce_resource_comparison "idle baseline" "$wallr_cpu" "$awww_cpu"
 # remember the settled rss so the post-workload section can show the delta.
 wallr_baseline_rss=$(process_rss_kib "$wallr_pid")
 awww_baseline_rss=$(process_rss_kib "$awww_pid")
 
 echo
-echo "## ⚡ Hot same-image static latency"
+echo "## Same-image request latency"
 echo
 echo "This measures an idempotent request after both daemons already show the image."
-echo "🏆 The fastest mean latency wins this round."
+echo " The fastest mean latency wins this round."
 echo
 hot_prepare="$wallr_bin set '${images[0]}' --duration 0 --no-theme && awww img --namespace '$awww_namespace' '${images[0]}'"
 run_table 2 20 "$hot_prepare" \
@@ -454,10 +454,10 @@ run_table 2 20 "$hot_prepare" \
     "awww img --namespace '$awww_namespace' '${images[0]}'"
 
 echo
-echo "## 🚀 Zero-duration static path"
+echo "## Static image switching"
 echo
 echo 'Each timed command switches from a different static image with transitions disabled.'
-echo '🏆 The fastest mean latency wins this round.'
+echo ' The fastest mean latency wins this round.'
 echo 'wallr uses `wl_shm` when the output has not used the GPU presentation path; otherwise it preserves the GPU surface protocol for compositor compatibility.'
 echo
 first_alternate=$(alternate_image "${images[0]}")
@@ -469,13 +469,13 @@ run_table 2 20 "$switch_prepare" \
     "awww img --namespace '$awww_namespace' '${images[0]}'"
 
 echo
-echo "## 🔄 Distinct-image switch latency"
+echo "## Distinct-image switching"
 echo
 echo "This measures changing to several different images."
-echo "🏆 Each image below is its own round with its own winner."
+echo " Each image below is its own round with its own comparison."
 echo
 for image in "${images[@]}"; do
-    echo "### 🖼️ $(basename "$image")"
+    echo "### $(basename "$image")"
     alternate=$(alternate_image "$image")
     prepare="$wallr_bin set '$alternate' --duration 0 --no-theme && awww img --namespace '$awww_namespace' '$alternate' && sleep 0.75"
     run_table 1 5 "$prepare" \
@@ -487,11 +487,11 @@ done
 # BENCHMARK_INCLUDE_ANIMATED=0.
 if [[ "${BENCHMARK_INCLUDE_ANIMATED:-1}" != 0 && -s "$root_dir/samples/extra.gif" ]]; then
     echo
-    echo "## 🎞️ Animated GIF submission latency"
+    echo "## Animated GIF submission latency"
     echo
     echo "Both programs support GIF input. This measures submission latency only;"
     echo "smoothness and steady-state animation cost require a separate profiler."
-    echo "🏆 The fastest mean submission wins this round."
+    echo " The fastest mean submission wins this round."
     echo
     animated_alternate=$(alternate_image "$root_dir/samples/extra.gif")
     prepare="$wallr_bin set '$animated_alternate' --duration 0 --no-theme && awww img --namespace '$awww_namespace' '$animated_alternate' && sleep 0.75"
@@ -507,7 +507,7 @@ fi
 awww_img "$initial_image" >/dev/null 2>&1 || true
 sleep 3
 echo
-echo "## 🧘 Post-workload resident state"
+echo "## Post-workload resident state"
 echo
 echo "This shows memory and CPU after all wallpaper changes finish."
 echo
@@ -526,9 +526,9 @@ echo "|:--|--:|"
 print_rss_change wallr "$wallr_baseline_rss" "$(process_rss_kib "$wallr_pid")"
 print_rss_change awww "$awww_baseline_rss" "$(process_rss_kib "$awww_pid")"
 echo
-announce_resource_winner "post-workload" "$wallr_cpu" "$awww_cpu"
+announce_resource_comparison "post-workload" "$wallr_cpu" "$awww_cpu"
 echo
-echo "## 🩺 Daemon health"
+echo "## Daemon health"
 echo
 echo "| Check | Result |"
 echo "|:--|:--|"
@@ -546,29 +546,29 @@ if [[ -n "${local_log:-}" && -s "$local_log" ]]; then
     echo '```'
 fi
 echo
-echo "## 🏁 Measured result"
+echo "## Scope"
 echo
 # one round per table; a tie counts for neither side.
 if ((wallr_round_wins > awww_round_wins)); then
-    echo "> 🏆 Overall winner: wallr: ${wallr_round_wins} round(s) won vs ${awww_round_wins} for awww (${tied_rounds} tied)."
+    echo "> Overall comparison: wallr: ${wallr_round_wins} round(s) won vs ${awww_round_wins} for awww (${tied_rounds} tied)."
 elif ((awww_round_wins > wallr_round_wins)); then
-    echo "> 🏆 Overall winner: awww: ${awww_round_wins} round(s) won vs ${wallr_round_wins} for wallr (${tied_rounds} tied)."
+    echo "> Overall comparison: awww: ${awww_round_wins} round(s) won vs ${wallr_round_wins} for wallr (${tied_rounds} tied)."
 elif (((wallr_round_wins + awww_round_wins + tied_rounds) > 0)); then
-    echo "> 🤝 Overall result: tie: ${wallr_round_wins} round(s) each (${tied_rounds} tied)."
+    echo "> Overall result: tie: ${wallr_round_wins} round(s) each (${tied_rounds} tied)."
 else
-    echo "> ⚠️ Overall winner: could not be determined."
+    echo "> Overall comparison: could not be determined."
 fi
 echo
-echo "wallr and awww are optimized for different trade-offs. This run measures"
-echo "wallr's switching latency against awww's switching latency. It does not"
-echo "establish a universal winner across all GPUs, compositors, resolutions,"
-echo "idle states, animated images, or video formats."
+
+
+
+
 echo
-echo "Use the switching tables for latency decisions and the resident-state"
-echo "table for idle RAM/CPU decisions."
+
+
 echo
-echo "Measured scope: this run reports the measured winner for each workload."
-echo "Static switching, idle resource use, and duplicate requests are not"
-echo "universal claims; repeat the benchmark on the target compositor and GPU."
+
+
+
 echo
 printf 'Report saved to: `%s`\n' "$report_file"
