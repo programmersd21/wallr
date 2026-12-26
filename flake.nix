@@ -29,7 +29,7 @@
         packages = {
             wallr = pkgs.rustPlatform.buildRustPackage {
               pname = "wallr";
-              version = "0.11.0";
+              version = "0.12.0";
             src = self;
 
             cargoLock.lockFile = ./Cargo.lock;
@@ -40,6 +40,7 @@
               llvmPackages.libclang
               pkgs.rustPlatform.bindgenHook
               pkgs.makeWrapper
+              pkgs.ffmpeg
             ];
 
             buildInputs = [
@@ -48,8 +49,7 @@
               pkgs.ffmpeg
             ];
 
-            # Skip tests that require a Wayland compositor
-            doCheck = false;
+            doCheck = true;
 
             LIBCLANG_PATH = "${llvmPackages.libclang.lib}/lib";
 
