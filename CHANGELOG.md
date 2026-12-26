@@ -11,7 +11,7 @@
 ### build
 
 - stable and MSRV CI jobs install the FFmpeg command-line tool required by video integration tests.
-- Nix package checks are enabled so the package build runs the workspace test suite.
+- Nix package checks are enabled so the package build runs the workspace test suite, with the FFmpeg CLI available to integration fixtures.
 - workspace crate and Nix package versions are aligned at 0.12.0.
 
 ### changed
