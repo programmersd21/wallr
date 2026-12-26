@@ -45,7 +45,7 @@ type, uniform mapping, and tests. new theme providers need a runner and a
 prepare releases on a branch and open a pull request against `main`:
 
 1. update the workspace version and internal dependency versions in
-   `Cargo.toml`, then regenerate `Cargo.lock` with `cargo check --workspace`.
+   `Cargo.toml`, then regenerate `Cargo.lock` with `cargo check --workspace --locked` only after updating the lockfile, or run `cargo check --workspace` to refresh it.
 2. match the version in `flake.nix`, the crate readme dependency examples,
    the ci version checks, and the publish workflow's default version.
 3. add a dated `CHANGELOG.md` entry describing the user-visible changes.
@@ -53,14 +53,14 @@ prepare releases on a branch and open a pull request against `main`:
    `nix flake check` and `nix build` on linux.
 5. run the build and test checks above and merge the release pull request.
 6. create and push a release tag from the merged release commit using
-   `v<version>`, such as `v0.11.0`. the version must match the cargo workspace
+   `v<version>`, using the version being released. the version must match the cargo workspace
    version and have a matching changelog entry; the release workflow verifies
    these and that the checkout matches the tag before building binaries.
 7. dispatch the separate **publish crates** workflow against the same release
    tag and workspace version, for example:
 
    ```sh
-   gh workflow run publish.yml --ref v0.11.0 -f version=0.11.0
+   gh workflow run publish.yml --ref v<version> -f version=<version>
    ```
 
    verify that both workflows succeed. the tag-triggered release workflow
