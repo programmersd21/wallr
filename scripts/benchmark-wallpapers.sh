@@ -354,8 +354,8 @@ announce_resource_comparison() {
 
     wallr_rss=$(ps -o rss= -p "$wallr_pid" 2>/dev/null || true)
     awww_rss=$(ps -o rss= -p "$awww_pid" 2>/dev/null || true)
-    wallr_rss=\${wallr_rss// /}
-    awww_rss=\${awww_rss// /}
+    wallr_rss=${wallr_rss// /}
+    awww_rss=${awww_rss// /}
 
     if [[ ! "$wallr_rss" =~ ^[0-9]+$ || ! "$awww_rss" =~ ^[0-9]+$ ]]; then
         echo "Resources ($context): unavailable."
@@ -366,7 +366,7 @@ announce_resource_comparison() {
     wallr_mib=$(awk -v rss="$wallr_rss" 'BEGIN { printf "%.1f", rss / 1024 }')
     awww_mib=$(awk -v rss="$awww_rss" 'BEGIN { printf "%.1f", rss / 1024 }')
     printf 'Resources (%s): wallr=%s MiB, awww=%s MiB; CPU wallr=%s%%, awww=%s%%.\n' \
-        "$context" "$wallr_mib" "$awww_mib" "\${wallr_cpu:-n/a}" "\${awww_cpu:-n/a}"
+        "$context" "$wallr_mib" "$awww_mib" "${wallr_cpu:-n/a}" "${awww_cpu:-n/a}"
 }
 
 # runs one hyperfine comparison: `prepare` before every run, then each command
