@@ -38,6 +38,7 @@ jobs:
           fetch-depth: 0
 
       - name: Verify release tag and workspace versions
+        id: verify-release
         env:
           INPUT_TAG: ${{ inputs.tag_name }}
           EVENT_NAME: ${{ github.event_name }}
@@ -70,6 +71,7 @@ jobs:
           }
 
           TAG_VERSION="${TAG#v}"
+          echo "release_version=$TAG_VERSION" >> "$GITHUB_OUTPUT"
 
           python3 - "$TAG_VERSION" <<'PY'
           import json
@@ -310,7 +312,7 @@ jobs:
         uses: softprops/action-gh-release@v3.0.3
         with:
           tag_name: ${{ inputs.tag_name || github.ref_name }}
-          name: wallr ${{ inputs.tag_name || github.ref_name }}
+          name: wallr ${{ steps.verify-release.outputs.release_version }}
           draft: false
           prerelease: ${{ contains(inputs.tag_name || github.ref_name, '-') }}
           fail_on_unmatched_files: true
