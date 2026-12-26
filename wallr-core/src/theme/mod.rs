@@ -65,6 +65,14 @@ pub fn dispatch_theme(
 /// original path so wallpaper setting still succeeds.
 #[allow(clippy::doc_markdown, clippy::doc_lazy_continuation)]
 fn resolve_theme_image(image_path: &Path) -> Option<PathBuf> {
+    let cache_dir = dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("wallr")
+        .join("theme");
+    resolve_theme_image_in_cache(image_path, &cache_dir)
+}
+
+fn resolve_theme_image_in_cache(image_path: &Path, cache_dir: &Path) -> Option<PathBuf> {
     let ext = image_path
         .extension()
         .and_then(|e| e.to_str())
@@ -78,12 +86,7 @@ fn resolve_theme_image(image_path: &Path) -> Option<PathBuf> {
         return None;
     }
 
-    let cache_dir = dirs::cache_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("wallr")
-        .join("theme");
-
-    if let Err(e) = fs::create_dir_all(&cache_dir) {
+    if let Err(e) = fs::create_dir_all(cache_dir) {
         tracing::warn!("theme frame cache dir create failed: {e}");
         return None;
     }
@@ -648,7 +651,9 @@ mod tests {
         }
         std::fs::write(&path, bytes).unwrap();
 
-        let cached = resolve_theme_image(&path).expect("gif should produce a theme frame");
+        let cache_dir = dir.path().join("cache");
+        let cached = resolve_theme_image_in_cache(&path, &cache_dir)
+            .expect("gif should produce a theme frame");
         assert!(cached.is_file());
         assert_eq!(image::open(cached).unwrap().dimensions(), (1, 1));
     }
