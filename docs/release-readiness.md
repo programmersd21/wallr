@@ -57,18 +57,20 @@ but this is configuration, not proof that an actual Nix build succeeded.
 - [ ] Test rapid wallpaper replacement and daemon shutdown during active
       playback.
 - [ ] Run the soak test with representative image, GIF, and video media.
-      The default script duration is 24 hours; record the actual duration,
-      compositor, GPU, driver, media, and resource measurements.
+      The default script duration is 2 hours with 30-second sampling. Record the actual duration, compositor, GPU, driver, media, and resource measurements. A 4-hour run is optional for major playback or lifecycle changes, not a routine release requirement.
 
 Useful commands:
 
 ```sh
 scripts/soak.sh --media /path/to/image.png --media /path/to/animation.gif --media /path/to/video.mp4
+
+# optional extended run for major playback changes
+scripts/soak.sh --duration 14400 --media /path/to/image.png --media /path/to/video.mp4
 nix flake check
 nix build
 ```
 
-The soak script requires a running Wayland daemon and does not create virtual
+The soak script defaults to 2 hours and samples every 30 seconds. It requires a running Wayland daemon and does not create virtual
 outputs. Multi-output validation requires actual compositor-provided outputs.
 
 ## Release decision

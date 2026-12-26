@@ -230,6 +230,7 @@ for a useful bug report, include the compositor and driver versions, the output 
 - [matugen integration](docs/matugen-integration.md)
 - [architecture](docs/architecture.md)
 - [benchmarks and methodology](docs/benchmarks.md)
+- [0.12.0 release readiness](docs/release-readiness.md)
 - [changelog](CHANGELOG.md)
 
 ## contributing

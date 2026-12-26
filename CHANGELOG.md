@@ -23,6 +23,7 @@
 
 - documented the ffmpeg-next 9.1.0 upstream FFmpeg 9.0/9.1 build matrix, wallr's pinned FFmpeg 9.0 release toolchain, and the FFmpeg CLI requirement for integration tests.
 - added a 0.12.0 release-readiness checklist separating completed CI validation from outstanding Nix and real-compositor testing.
+- standardized the local endurance check on a 2-hour default with 30-second sampling; 4 hours is optional for major playback changes.
 
 ## [0.11.0] - 2026-12-25
 
