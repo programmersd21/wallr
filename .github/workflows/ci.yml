@@ -248,6 +248,7 @@ jobs:
             libxkbcommon-dev \
             libegl-dev \
             libgles-dev \
+            ffmpeg \
             libavcodec-dev \
             libavformat-dev \
             libavutil-dev \
