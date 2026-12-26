@@ -547,11 +547,9 @@ mod tests {
 
     #[test]
     fn stalled_decoder_restart_keeps_current_generation() {
-        let Ok(directory) = tempfile::tempdir() else {
-            return;
-        };
+        let directory = tempfile::tempdir().expect("temporary directory");
         let path = directory.path().join("restart-test.mp4");
-        let Ok(status) = std::process::Command::new("ffmpeg")
+        let output = std::process::Command::new("ffmpeg")
             .args([
                 "-hide_banner",
                 "-loglevel",
@@ -565,13 +563,13 @@ mod tests {
                 "-y",
             ])
             .arg(&path)
-            .status()
-        else {
-            return;
-        };
-        if !status.success() {
-            return;
-        }
+            .output()
+            .expect("ffmpeg must be installed for video integration tests");
+        assert!(
+            output.status.success(),
+            "ffmpeg fixture generation failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
 
         let prepared = VideoPlayback::prepare(
             &path,
