@@ -45,7 +45,7 @@ type, uniform mapping, and tests. new theme providers need a runner and a
 prepare releases on a branch and open a pull request against `main`:
 
 1. update the workspace version and internal dependency versions in
-   `Cargo.toml`, then regenerate `Cargo.lock` with `cargo check --workspace --locked` only after updating the lockfile, or run `cargo check --workspace` to refresh it.
+   `Cargo.toml`, then regenerate `Cargo.lock` with `cargo check --workspace`.
 2. match the version in `flake.nix`, the crate readme dependency examples,
    the ci version checks, and the publish workflow's default version.
 3. add a dated `CHANGELOG.md` entry describing the user-visible changes.
