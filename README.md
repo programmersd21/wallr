@@ -6,58 +6,6 @@
 
 image, gif, and video wallpapers for layer-shell compositors.
 
-<p>
-  <a href="https://github.com/programmersd21/wallr/releases/latest"><img src="https://img.shields.io/github/v/release/programmersd21/wallr?style=for-the-badge&label=release&color=8B5CF6" alt="latest release"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/programmersd21/wallr?style=for-the-badge&color=14B8A6" alt="license"></a>
-  <a href="https://github.com/programmersd21/wallr"><img src="https://img.shields.io/github/stars/programmersd21/wallr?style=for-the-badge&color=FBBF24&logoColor=111111" alt="github stars"></a>
-  <a href="https://github.com/programmersd21/wallr/network/members"><img src="https://img.shields.io/github/forks/programmersd21/wallr?style=for-the-badge&color=3B82F6" alt="github forks"></a>
-  <a href="https://github.com/programmersd21/wallr/commits/main"><img src="https://img.shields.io/github/last-commit/programmersd21/wallr?style=for-the-badge&color=06B6D4" alt="latest commit"></a>
-  <a href="https://github.com/programmersd21/wallr/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/programmersd21/wallr/ci.yml?branch=main&style=for-the-badge&label=ci&color=22C55E" alt="ci status"></a>
-</p>
-
-<p><strong>🌍 platforms</strong></p>
-<p>
-  <a href="#compositor-compatibility"><img src="https://img.shields.io/badge/linux-supported-FCC624?style=for-the-badge&logo=linux&logoColor=111111" alt="linux supported"></a>
-  <a href="#compositor-compatibility"><img src="https://img.shields.io/badge/windows-not_supported-0078D4?style=for-the-badge&logo=windows&logoColor=white" alt="windows not supported"></a>
-  <a href="#compositor-compatibility"><img src="https://img.shields.io/badge/macos-not_supported-555555?style=for-the-badge&logo=apple&logoColor=white" alt="macos not supported"></a>
-</p>
-
-<p><strong>🪟 compositors</strong></p>
-<p>
-  <a href="docs/compositor-support.md"><img src="https://img.shields.io/badge/hyprland-supported-58E1FF?style=for-the-badge&logo=hyprland&logoColor=111111" alt="hyprland supported"></a>
-  <a href="docs/compositor-support.md"><img src="https://img.shields.io/badge/sway-supported-46A758?style=for-the-badge&logo=sway&logoColor=white" alt="sway supported"></a>
-  <a href="docs/compositor-support.md"><img src="https://img.shields.io/badge/niri-supported-5865F2?style=for-the-badge&logo=wayland&logoColor=white" alt="niri supported"></a>
-  <a href="docs/compositor-support.md"><img src="https://img.shields.io/badge/mangowm-supported-F97316?style=for-the-badge&logo=wayland&logoColor=white" alt="mangowm supported"></a>
-  <a href="docs/compositor-support.md"><img src="https://img.shields.io/badge/kde_plasma-conditional-3DAEE9?style=for-the-badge&logo=kdeplasma&logoColor=white" alt="kde plasma conditional support"></a>
-  <a href="docs/compositor-support.md"><img src="https://img.shields.io/badge/gnome%2Fmutter-unsupported-4A86CF?style=for-the-badge&logo=gnome&logoColor=white" alt="gnome and mutter unsupported"></a>
-  <a href="docs/compositor-support.md"><img src="https://img.shields.io/badge/x11-unsupported-555555?style=for-the-badge&logo=xorg&logoColor=white" alt="x11 unsupported"></a>
-</p>
-
-<p><strong>📦 install</strong></p>
-<p>
-  <a href="#arch-linux"><img src="https://img.shields.io/badge/arch_linux-aur-1793D1?style=for-the-badge&logo=archlinux&logoColor=white" alt="arch linux aur"></a>
-  <a href="#cargo"><img src="https://img.shields.io/badge/cargo-crates.io-000000?style=for-the-badge&logo=rust&logoColor=white" alt="cargo crates.io"></a>
-  <a href="#nix"><img src="https://img.shields.io/badge/nix-flake-5277C3?style=for-the-badge&logo=nixos&logoColor=white" alt="nix flake"></a>
-  <a href="#github-release"><img src="https://img.shields.io/badge/github-prebuilt_release-181717?style=for-the-badge&logo=github&logoColor=white" alt="github prebuilt release"></a>
-</p>
-
-<p><strong>🎬 video decoding</strong></p>
-<p>
-  <a href="docs/video-wallpaper.md"><img src="https://img.shields.io/badge/ffmpeg-decoder-007808?style=for-the-badge&logo=ffmpeg&logoColor=white" alt="ffmpeg video decoder"></a>
-  <a href="docs/video-wallpaper.md"><img src="https://img.shields.io/badge/nvdec-when_available-76B900?style=for-the-badge&logo=nvidia&logoColor=white" alt="nvdec when available"></a>
-  <a href="docs/video-wallpaper.md"><img src="https://img.shields.io/badge/va--api-when_available-EE7913?style=for-the-badge&logo=intel&logoColor=white" alt="va-api when available"></a>
-  <a href="docs/video-wallpaper.md"><img src="https://img.shields.io/badge/software-fallback-6E7781?style=for-the-badge&logo=ffmpeg&logoColor=white" alt="software decoding fallback"></a>
-</p>
-
-<p><strong>🎨 gpu rendering</strong></p>
-<p>
-  <a href="Cargo.toml"><img src="https://img.shields.io/badge/rust-1.90%2B-DEA584?style=for-the-badge&logo=rust&logoColor=111111" alt="rust 1.90 or newer"></a>
-  <a href="docs/compositor-support.md"><img src="https://img.shields.io/badge/wayland-wlr--layer--shell-7C3AED?style=for-the-badge&logo=wayland&logoColor=white" alt="wayland layer shell"></a>
-  <a href="docs/architecture.md"><img src="https://img.shields.io/badge/wgpu-renderer-F97316?style=for-the-badge" alt="wgpu renderer"></a>
-  <a href="docs/architecture.md"><img src="https://img.shields.io/badge/vulkan-backend-AC162C?style=for-the-badge&logo=vulkan&logoColor=white" alt="vulkan rendering backend"></a>
-  <a href="docs/architecture.md"><img src="https://img.shields.io/badge/gles-backend-8BC34A?style=for-the-badge&logo=opengl&logoColor=white" alt="gles rendering backend"></a>
-</p>
-
 </div>
 
 [view demo](#demo) · [documentation](docs/README.md) · [contribute](CONTRIBUTING.md)
