@@ -1,6 +1,9 @@
 mod image;
 
-use image::prepared_image_dimensions;
+use image::{
+    prepared_image_dimensions, validate_image_memory, validate_texture_dimensions,
+    validate_texture_memory, MAX_TEXTURE_BYTES,
+};
 use image::GenericImageView;
 use wgpu::util::DeviceExt;
 
@@ -8,7 +11,6 @@ use crate::video::{GpuSelection, VideoFrameData, YuvColorInfo, YuvMatrix, YuvRan
 
 // safety caps for untrusted image data: 256 MiB for one gpu texture and
 // 512 MiB for a cpu-side static decode.
-const MAX_TEXTURE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_STATIC_DECODE_BYTES: u64 = 512 * 1024 * 1024;
 
 /// owns the wgpu device and every long-lived gpu resource. one renderer is
@@ -1078,49 +1080,11 @@ pub enum FrameStatus {
     Lost,
 }
 
-fn validate_texture_dimensions(width: u32, height: u32, limit: u32) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        width > 0 && height > 0,
-        "texture dimensions must be non-zero, got {width}x{height}"
-    );
-    anyhow::ensure!(
-        width <= limit && height <= limit,
-        "texture dimensions {width}x{height} exceed the GPU limit of {limit}"
-    );
-    Ok(())
-}
 
-fn validate_texture_memory(width: u32, height: u32, bytes_per_pixel: u64) -> anyhow::Result<()> {
-    validate_image_memory(
-        width,
-        height,
-        bytes_per_pixel,
-        MAX_TEXTURE_BYTES,
-        "texture allocation",
-    )
-}
 
-fn validate_image_memory(
-    width: u32,
-    height: u32,
-    bytes_per_pixel: u64,
-    limit: u64,
-    label: &str,
-) -> anyhow::Result<()> {
-    // checked math on purpose: width*height*bpp can overflow u64 for hostile
-    // dimensions, and an overflowed value would pass the limit check.
-    let bytes = u64::from(width)
-        .checked_mul(u64::from(height))
-        .and_then(|pixels| pixels.checked_mul(bytes_per_pixel))
-        .ok_or_else(|| anyhow::anyhow!("{label} size overflow for {width}x{height}"))?;
-    anyhow::ensure!(
-        bytes <= limit,
-        "{label} for {width}x{height} requires approximately {:.1} MiB, exceeding the {:.0} MiB safety limit",
-        bytes as f64 / (1024.0 * 1024.0),
-        limit as f64 / (1024.0 * 1024.0)
-    );
-    Ok(())
-}
+
+
+
 
 
 
