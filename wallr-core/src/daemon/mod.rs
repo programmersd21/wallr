@@ -336,7 +336,13 @@ fn queue_after_hooks(
     path: std::path::PathBuf,
     options: SetOptions,
 ) {
-    let generation = generation.fetch_add(1, Ordering::AcqRel) + 1;
+    let generation = {
+        let _status = queue
+            .last_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        generation.fetch_add(1, Ordering::AcqRel) + 1
+    };
     queue.submit(ThemeJob::After {
         generation,
         config: Box::new(config),
