@@ -307,8 +307,8 @@ fn set_theme_error_if_current(
     job_generation: u64,
     error: Option<String>,
 ) {
-    if generation.load(Ordering::Acquire) == job_generation
-        && let Ok(mut last_error) = last_error.lock()
+    if let Ok(mut last_error) = last_error.lock()
+        && generation.load(Ordering::Acquire) == job_generation
     {
         *last_error = error;
     }
