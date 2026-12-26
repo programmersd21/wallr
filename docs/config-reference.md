@@ -58,7 +58,7 @@ effects:
 and `center` displays at native pixel size, cropping oversized images. `stretch`
 matches the output dimensions.
 `wallpaper.monitors` contains entries with a required `name` and optional
-`file`. On startup, a saved wallpaper takes priority; otherwise Wallr uses the
+`file`. On startup, a saved wallpaper takes priority; otherwise wallr uses the
 matching monitor file, then `wallpaper.default`. `wallpaper.mute` remains
 accepted for compatibility. Setting it to `false` prints a warning because
 video audio is not supported and stays muted. Theme providers are `none`,
@@ -71,7 +71,7 @@ name. `video.preload_frames` is limited to 1 through 3 during playback.
 `history.limit` sets the maximum entries saved per monitor.
 
 `hooks.before` runs before a requested wallpaper is applied. If it fails,
-Wallr reports the error and leaves the current wallpaper in place. After-hooks,
+wallr reports the error and leaves the current wallpaper in place. After-hooks,
 theme generation, and reload commands run after a successful apply.
 
 the `effects` values are validated when the config loads and applied to image,
