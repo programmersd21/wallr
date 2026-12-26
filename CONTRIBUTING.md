@@ -60,7 +60,7 @@ prepare releases on a branch and open a pull request against `main`:
    tag and workspace version, for example:
 
    ```sh
-   gh workflow run publish.yml --ref v<version> -f version=<version>
+   gh workflow run publish.yml --ref vX.Y.Z -f version=X.Y.Z
    ```
 
    verify that both workflows succeed. the tag-triggered release workflow
