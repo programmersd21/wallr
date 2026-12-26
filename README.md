@@ -6,9 +6,9 @@
 
 image, gif, and video wallpapers for layer-shell compositors.
 
-</div>
-
 [view demo](#demo) · [documentation](docs/README.md) · [contribute](CONTRIBUTING.md)
+
+</div>
 
 ## demo
 
