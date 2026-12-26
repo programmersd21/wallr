@@ -133,6 +133,7 @@ jobs:
             libavformat-dev \
             libavutil-dev \
             libswscale-dev \
+            ffmpeg \
             libx11-dev \
             libasound2-dev \
             libudev-dev \
@@ -148,10 +149,9 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ${{ github.workspace }}/.vcpkg-cache
-          key: wallr-vcpkg-archives-${{ runner.os }}-${{ env.VCPKG_COMMIT }}-${{ env.VCPKG_CACHE_REVISION }}-${{ hashFiles('.github/vcpkg-triplets/**') }}
+          key: wallr-vcpkg-archives-${{ runner.os }}-${{ env.VCPKG_COMMIT }}-${{ env.VCPKG_CACHE_REVISION }}-${{ hashFiles('.github/vcpkg-triplets/**') }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            wallr-vcpkg-archives-${{ runner.os }}-${{ env.VCPKG_COMMIT }}-
-            wallr-vcpkg-archives-${{ runner.os }}-
+            wallr-vcpkg-archives-${{ runner.os }}-${{ env.VCPKG_COMMIT }}-${{ env.VCPKG_CACHE_REVISION }}-${{ hashFiles('.github/vcpkg-triplets/**') }}-
 
       - name: Report vcpkg cache status
         env:
@@ -195,7 +195,7 @@ jobs:
             --overlay-triplets="$GITHUB_WORKSPACE/.github/vcpkg-triplets"
 
       - name: Save vcpkg binary archives
-        if: always() && !cancelled()
+        if: success()
         uses: actions/cache/save@v6
         with:
           path: ${{ github.workspace }}/.vcpkg-cache
