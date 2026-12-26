@@ -228,7 +228,7 @@ jobs:
               )
 
           if not re.search(
-              rf"default:\s*['"]{re.escape(version)}['"]",
+              rf"default:\s*'{re.escape(version)}'",
               publish,
           ):
               raise SystemExit(
