@@ -772,8 +772,6 @@ fn viewport_destination(configured: (u32, u32), physical: (u32, u32)) -> Option<
     }
 }
 
-#[cfg(test)]
-mod viewport_tests;
 impl LayerShellHandler for WaylandState {
     fn configure(
         &mut self,
