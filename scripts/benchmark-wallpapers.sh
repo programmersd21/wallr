@@ -142,14 +142,14 @@ printf -- '- wallr daemon FFmpeg linkage: %s\n' "$ffmpeg_linkage"
 echo "- Memory baseline: sampled after both daemons showed the same image for 5 seconds"
 echo
 echo
-echo "## How to read this report"
+echo "## Measurements"
 echo
 echo "- **Latency:** time required to submit a wallpaper change."
 echo "- **RAM:** resident memory used by the daemon, shown in MiB."
 echo "- **CPU:** average process CPU use over a one-second sample."
 echo "- **Relative:** how much slower the second command was than wallr."
 
-echo "- **comparison:** every step ends with a  comparison line so you can skim the report."
+
 echo
 
 images=("$@")
@@ -331,82 +331,42 @@ print_rss_change() {
 
 # win counters are globals: each round updates them and the final summary
 # tallies them, so "overall comparison" is rounds won, not a metric average.
-wallr_round_wins=0
-awww_round_wins=0
-tied_rounds=0
-
-# parse a hyperfine --export-markdown table and print a one-line  comparison.
-# expects two data rows (wallr vs awww) with a mean column sharing one unit.
-# prints the comparison line and updates the running win counters.
 announce_latency_comparison() {
     local table=$1
-    local wallr_mean="" awww_mean="" unit="ms"
+    local wallr_mean awww_mean unit
 
-    unit=$(sed -n 's/.*Mean \[\([^]]*\)\].*/\1/p' "$table" | head -n 1)
+    unit=$(sed -n 's/.*Mean \\[\\([^]]*\\)\\].*/\\1/p' "$table" | head -n 1)
     [[ -n "$unit" ]] || unit="ms"
-
-    # Hyperfine's markdown exporter keeps commands in the second pipe field
-    # and the mean in the third. Parse those fields directly; the previous
-    # line-by-line shell matcher could mistake the alignment row for a data
-    # row and silently discard otherwise valid measurements.
     wallr_mean=$(awk -F'|' '$2 ~ /wallr/ {print $3; exit}' "$table" | awk '{print $1}')
     awww_mean=$(awk -F'|' '$2 ~ /awww/ {print $3; exit}' "$table" | awk '{print $1}')
 
     if [[ -z "$wallr_mean" || -z "$awww_mean" ]]; then
-        echo "> comparison: could not be determined from this run."
+        echo "Latency: unavailable (incomplete measurements)."
         return 0
     fi
 
-    local faster ratio
-    faster=$(awk -v w="$wallr_mean" -v a="$awww_mean" 'BEGIN { print (w <= a) ? "wallr" : "awww" }')
-    ratio=$(awk -v w="$wallr_mean" -v a="$awww_mean" 'BEGIN { lo = (w < a ? w : a); hi = (w > a ? w : a); printf "%.2f", hi / lo }')
-
-    if [[ "$wallr_mean" == "$awww_mean" ]]; then
-        tied_rounds=$((tied_rounds + 1))
-        echo "> comparison: tie; wallr and awww both averaged ${wallr_mean} ${unit}."
-    elif [[ "$faster" == "wallr" ]]; then
-        wallr_round_wins=$((wallr_round_wins + 1))
-        echo "> comparison: wallr: ${ratio}x faster than awww (${wallr_mean} ${unit} vs ${awww_mean} ${unit})."
-    else
-        awww_round_wins=$((awww_round_wins + 1))
-        echo "> comparison: awww: ${ratio}x faster than wallr (${awww_mean} ${unit} vs ${wallr_mean} ${unit})."
-    fi
+    printf 'Latency: wallr=%s %s, awww=%s %s.\\n' "$wallr_mean" "$unit" "$awww_mean" "$unit"
 }
 
-# compare current rss of both daemons and print a one-line  comparison, plus the
-# cpu sample it was taken next to.
-# args: human-readable context label (e.g. "idle baseline")
 announce_resource_comparison() {
     local context=$1 wallr_cpu=$2 awww_cpu=$3
     local wallr_rss awww_rss
+
     wallr_rss=$(ps -o rss= -p "$wallr_pid" 2>/dev/null || true)
     awww_rss=$(ps -o rss= -p "$awww_pid" 2>/dev/null || true)
-    wallr_rss=${wallr_rss// /}
-    awww_rss=${awww_rss// /}
+    wallr_rss=\${wallr_rss// /}
+    awww_rss=\${awww_rss// /}
 
     if [[ ! "$wallr_rss" =~ ^[0-9]+$ || ! "$awww_rss" =~ ^[0-9]+$ ]]; then
-        echo "> comparison ($context RAM): could not be determined."
+        echo "Resources ($context): unavailable."
         return 0
     fi
 
-    local wallr_mib awww_mib ratio
+    local wallr_mib awww_mib
     wallr_mib=$(awk -v rss="$wallr_rss" 'BEGIN { printf "%.1f", rss / 1024 }')
     awww_mib=$(awk -v rss="$awww_rss" 'BEGIN { printf "%.1f", rss / 1024 }')
-    ratio=$(awk -v w="$wallr_rss" -v a="$awww_rss" 'BEGIN { lo = (w < a ? w : a); hi = (w > a ? w : a); if (lo == 0) print "n/a"; else printf "%.2f", hi / lo }')
-    [[ -n "$wallr_cpu" ]] || wallr_cpu="n/a"
-    [[ -n "$awww_cpu" ]] || awww_cpu="n/a"
-
-    if ((wallr_rss == awww_rss)); then
-        tied_rounds=$((tied_rounds + 1))
-        echo "> comparison ($context RAM): tie; both use ${wallr_mib} MiB."
-    elif ((wallr_rss < awww_rss)); then
-        wallr_round_wins=$((wallr_round_wins + 1))
-        echo "> comparison ($context RAM): wallr: ${ratio}x leaner than awww (${wallr_mib} MiB vs ${awww_mib} MiB)."
-    else
-        awww_round_wins=$((awww_round_wins + 1))
-        echo "> comparison ($context RAM): awww: ${ratio}x leaner than wallr (${awww_mib} MiB vs ${wallr_mib} MiB)."
-    fi
-    echo "> CPU sample ($context): wallr ${wallr_cpu}% vs awww ${awww_cpu}% (one-second process CPU time)."
+    printf 'Resources (%s): wallr=%s MiB, awww=%s MiB; CPU wallr=%s%%, awww=%s%%.\\n' \\
+        "$context" "$wallr_mib" "$awww_mib" "\${wallr_cpu:-n/a}" "\${awww_cpu:-n/a}"
 }
 
 # runs one hyperfine comparison: `prepare` before every run, then each command
@@ -548,27 +508,8 @@ fi
 echo
 echo "## Scope"
 echo
-# one round per table; a tie counts for neither side.
-if ((wallr_round_wins > awww_round_wins)); then
-    echo "> Overall comparison: wallr: ${wallr_round_wins} round(s) won vs ${awww_round_wins} for awww (${tied_rounds} tied)."
-elif ((awww_round_wins > wallr_round_wins)); then
-    echo "> Overall comparison: awww: ${awww_round_wins} round(s) won vs ${wallr_round_wins} for wallr (${tied_rounds} tied)."
-elif (((wallr_round_wins + awww_round_wins + tied_rounds) > 0)); then
-    echo "> Overall result: tie: ${wallr_round_wins} round(s) each (${tied_rounds} tied)."
-else
-    echo "> Overall comparison: could not be determined."
-fi
-echo
-
-
-
-
-echo
-
-
-echo
-
-
-
+echo "Results apply to this host, compositor, GPU and workload."
+echo "Latency measures command submission, not presentation."
+echo "Repeat on the target system before drawing broader conclusions."
 echo
 printf 'Report saved to: `%s`\n' "$report_file"
