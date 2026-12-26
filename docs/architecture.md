@@ -112,3 +112,30 @@ logical surface units. Compositors without those protocols use integer scale.
 - `wallr-common`: shared cli, configuration, effects, and ipc types.
 - `wallr-core`: daemon, wayland integration, rendering, playback, and themes.
 - `wallr`: the client and daemon executable entry points.
+
+## source layout
+
+The large implementation files are split by responsibility while retaining
+their existing parent-module scope. This keeps private item access and runtime
+behavior unchanged during the source reorganization.
+
+- `daemon/wayland.rs`: Wayland protocol state, output callbacks, and worker setup.
+- `daemon/playback.rs`: per-output render state, image/GIF/video playback, and presentation.
+- `daemon/targets.rs`: monitor target resolution and shared render-state snapshots.
+- `daemon/lifecycle.rs`: daemon startup, IPC handling, reload, and output render-state creation.
+- `video/decoder/types.rs`: decoder state, metadata, frame types, and bounded queue primitives.
+- `video/decoder/session.rs`: decoder session setup, controls, seeking, and decode-thread lifecycle.
+- `video/decoder/ffmpeg.rs`: FFmpeg hardware setup, frame conversion, timing helpers, and teardown.
+- `renderer/device.rs`: GPU device, pipeline, texture, and renderer resource setup.
+- `renderer/image_prepare.rs`: CPU-side static image preparation.
+- `renderer/frame.rs`: frame uniforms and surface presentation.
+- `renderer/tests.rs`: renderer regression tests.
+- `cli/config.rs`, `cli/output.rs`, `cli/stdin.rs`, `cli/process.rs`, and
+  `cli/run.rs`: CLI configuration, output formatting, stdin staging, process
+  setup, and command execution.
+
+These source fragments are included into their existing parent modules. They
+are deliberately not independent Rust privacy modules yet: preserving current
+visibility avoids broad API changes during a behavior-preserving split. Any
+future conversion to separate `mod` boundaries should make visibility changes
+explicit and be validated independently.
