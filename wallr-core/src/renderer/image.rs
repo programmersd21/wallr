@@ -47,8 +47,11 @@ pub(super) fn prepared_image_dimensions(
     )
 }
 
-
-pub(super) fn validate_texture_dimensions(width: u32, height: u32, limit: u32) -> anyhow::Result<()> {
+pub(super) fn validate_texture_dimensions(
+    width: u32,
+    height: u32,
+    limit: u32,
+) -> anyhow::Result<()> {
     anyhow::ensure!(
         width > 0 && height > 0,
         "texture dimensions must be non-zero, got {width}x{height}"
@@ -60,7 +63,11 @@ pub(super) fn validate_texture_dimensions(width: u32, height: u32, limit: u32) -
     Ok(())
 }
 
-pub(super) fn validate_texture_memory(width: u32, height: u32, bytes_per_pixel: u64) -> anyhow::Result<()> {
+pub(super) fn validate_texture_memory(
+    width: u32,
+    height: u32,
+    bytes_per_pixel: u64,
+) -> anyhow::Result<()> {
     validate_image_memory(
         width,
         height,
