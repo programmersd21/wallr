@@ -376,9 +376,12 @@ run_table() {
     shift 3
     local table
     table=$(mktemp)
-    timeout --foreground 90s hyperfine --warmup "$warmup" --runs "$runs" \
+    if ! timeout --foreground 90s hyperfine --warmup "$warmup" --runs "$runs" \
         --prepare "$prepare" \
-        --export-markdown "$table" "$@" >/dev/null 2>&1
+        --export-markdown "$table" "$@" >/dev/null 2>&1; then
+        rm -f "$table"
+        return 1
+    fi
     # hide the absolute path of the binary in the report - it differs per machine.
     sed "s|$wallr_bin|wallr|g" "$table"
     echo
