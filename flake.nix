@@ -48,8 +48,7 @@
               pkgs.ffmpeg
             ];
 
-            # Skip tests that require a Wayland compositor
-            doCheck = false;
+            doCheck = true;
 
             LIBCLANG_PATH = "${llvmPackages.libclang.lib}/lib";
 
