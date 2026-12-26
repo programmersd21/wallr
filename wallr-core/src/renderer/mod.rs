@@ -1,10 +1,7 @@
 mod image;
 
-use image::{
-    prepared_image_dimensions, validate_image_memory, validate_texture_dimensions,
-    validate_texture_memory,
-};
-use image::GenericImageView;
+use ::image::{DynamicImage, GenericImageView, RgbaImage};
+use image::{prepared_image_dimensions, validate_texture_dimensions, validate_texture_memory};
 use wgpu::util::DeviceExt;
 
 use crate::video::{GpuSelection, VideoFrameData, YuvColorInfo, YuvMatrix, YuvRange};
@@ -891,7 +888,7 @@ impl Renderer {
 
     pub fn load_texture(
         &self,
-        image: &image::DynamicImage,
+        image: &DynamicImage,
         output_width: u32,
         output_height: u32,
         scaling_mode: u32,
@@ -911,11 +908,11 @@ impl Renderer {
     /// output-aware sizing policy without allocating a gpu texture.
     pub fn prepare_image_rgba(
         &self,
-        image: &image::DynamicImage,
+        image: &DynamicImage,
         output_width: u32,
         output_height: u32,
         scaling_mode: u32,
-    ) -> anyhow::Result<(image::RgbaImage, u32, u32)> {
+    ) -> anyhow::Result<(RgbaImage, u32, u32)> {
         prepare_image_rgba(
             image,
             output_width,
@@ -931,12 +928,12 @@ impl Renderer {
 /// lazy gpu initialization: `wl_shm` outputs can decode and size static
 /// wallpapers before any wgpu device is created.
 pub fn prepare_image_rgba(
-    image: &image::DynamicImage,
+    image: &DynamicImage,
     output_width: u32,
     output_height: u32,
     scaling_mode: u32,
     max_texture_dimension: u32,
-) -> anyhow::Result<(image::RgbaImage, u32, u32)> {
+) -> anyhow::Result<(RgbaImage, u32, u32)> {
     let (width, height) = prepared_image_dimensions(
         image.width(),
         image.height(),
@@ -965,7 +962,7 @@ pub fn prepare_image_rgba(
         );
         let mut resizer = fast_image_resize::Resizer::new();
         resizer.resize(&source_view, &mut destination, None)?;
-        image::RgbaImage::from_raw(width, height, destination.into_vec())
+        RgbaImage::from_raw(width, height, destination.into_vec())
             .ok_or_else(|| anyhow::anyhow!("resizer returned an invalid RGBA buffer"))?
     };
     Ok((rgba, width, height))
@@ -1079,14 +1076,6 @@ pub enum FrameStatus {
     Outdated,
     Lost,
 }
-
-
-
-
-
-
-
-
 
 /// Everything needed to present one transition frame to a surface.
 pub struct FrameRequest<'a> {
