@@ -1841,10 +1841,9 @@ fn pts_to_duration(
         None => {
             // missing pts: derive the position from the stream's nominal frame
             // interval, then rebase it at the most recent seek/loop boundary.
-            let offset = Duration::try_from_secs_f64(
-                frame_index as f64 * nominal_interval.as_secs_f64(),
-            )
-            .ok()?;
+            let offset =
+                Duration::try_from_secs_f64(frame_index as f64 * nominal_interval.as_secs_f64())
+                    .ok()?;
             return Some(fallback_base.saturating_add(offset));
         }
     };
