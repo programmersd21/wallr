@@ -2,7 +2,7 @@ mod image;
 
 use image::{
     prepared_image_dimensions, validate_image_memory, validate_texture_dimensions,
-    validate_texture_memory, MAX_TEXTURE_BYTES,
+    validate_texture_memory,
 };
 use image::GenericImageView;
 use wgpu::util::DeviceExt;
