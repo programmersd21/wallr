@@ -467,3 +467,15 @@ fn reload_rejects_absurd_live_values() {
     cfg.daemon.max_fps = Some(crate::ipc::MAX_VIDEO_FPS + 1);
     assert!(validate_live_config(&cfg).is_err());
 }
+
+#[test]
+fn theme_error_updates_only_for_the_current_generation() {
+    let generation = std::sync::atomic::AtomicU64::new(2);
+    let last_error = std::sync::Mutex::new(None);
+
+    set_theme_error_if_current(&generation, &last_error, 1, Some("stale".to_string()));
+    assert_eq!(*last_error.lock().unwrap(), None);
+
+    set_theme_error_if_current(&generation, &last_error, 2, Some("current".to_string()));
+    assert_eq!(*last_error.lock().unwrap(), Some("current".to_string()));
+}
