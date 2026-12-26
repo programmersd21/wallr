@@ -92,6 +92,6 @@ run `scripts/install-static-ffmpeg.sh` to prepare the pinned static toolchain.
 
 ## FFmpeg compatibility
 
-wallr uses `ffmpeg-next` 9.1.0 for its Rust bindings. Its documented compatibility range extends through FFmpeg 8.0. FFmpeg 9.x is outside the currently documented binding range and is not supported by this release.
+wallr uses `ffmpeg-next` 9.1.0 and `ffmpeg-sys-next` 9.1.1. The `ffmpeg-next` README still describes compatibility through FFmpeg 8.0, but the v9.1.0 upstream CI matrix builds and tests against FFmpeg 9.0 and 9.1. wallr's own release build pins FFmpeg 9.0.1; the Nix flake lock resolves FFmpeg 9.0.2. FFmpeg 9.1 is covered upstream but is not part of wallr's release build matrix yet.
 
-For source builds, use FFmpeg 8.0 or an earlier version supported by the binding. The FFmpeg command-line tool is also required by the video integration tests.
+Use a matching FFmpeg 9.0.x development package for the current release build. The FFmpeg command-line tool is also required by the video integration tests.
