@@ -40,6 +40,7 @@
               llvmPackages.libclang
               pkgs.rustPlatform.bindgenHook
               pkgs.makeWrapper
+              pkgs.ffmpeg
             ];
 
             buildInputs = [
