@@ -4,6 +4,7 @@
 
 ### fixed
 
+- stale theme-worker completions can no longer overwrite status from a newer wallpaper request.
 - scheduler resume accounting now uses the same injected monotonic clock as playback position calculations, with deterministic coverage for repeated pause/resume cycles.
 - video integration fixtures now fail with diagnostics when FFmpeg is unavailable or fixture generation fails instead of silently skipping coverage.
 
