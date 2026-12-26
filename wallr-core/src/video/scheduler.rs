@@ -322,7 +322,6 @@ mod tests {
         assert!(scheduler.should_display(Duration::from_secs(7200)));
     }
 
-
     #[test]
     fn resume_uses_the_injected_clock() {
         let clock = ManualClock::new();
