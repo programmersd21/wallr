@@ -88,3 +88,10 @@ if video does not play, first test a still image and run `wallr ipc info`.
 for hardware issues, try `video.hw_decode: software`. source builds need the
 ffmpeg development libraries for dynamic builds. static builds are optional;
 run `scripts/install-static-ffmpeg.sh` to prepare the pinned static toolchain.
+
+
+## FFmpeg compatibility
+
+wallr uses `ffmpeg-next` 9.1.0 for its Rust bindings. That release documents compatibility through FFmpeg 8.0. FFmpeg 9.x is not considered supported until the binding exposes compatible APIs and the decoder, hardware paths and release builds pass the project test matrix.
+
+Use an FFmpeg version supported by the binding when building from source. The FFmpeg command-line tool is also required by the video integration tests.
