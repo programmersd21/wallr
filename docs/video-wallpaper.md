@@ -15,6 +15,7 @@ hardware acceleration is reported as active only after wallr receives a
 hardware-decoded frame. `wallr ipc info` shows the decoder state. nvidia
 decoding requires a working nvidia driver; vaapi requires a supported device
 and driver. software decoding remains available but can use more cpu.
+
 Repeated hardware-frame transfer failures trigger a software decoder restart.
 If visible playback stops advancing, wallr retries the decoder up to three
 times with bounded backoff, then logs an error and stops that playback.
@@ -26,15 +27,16 @@ decoded frame data in the worst case. multiple active outputs multiply this
 per-decoder bound. if playback falls behind, stale frames are dropped instead
 of allowing the queue to grow. this budget does not cover ffmpeg internal
 buffers, hardware frame pools, conversion buffers, gpu textures, or per-output
-renderer resources. presentation follows video timestamps. when a frame has no presentation timestamp,
-wallr derives its fallback position from the stream's nominal frame interval
-rather than assuming every source runs at 30 fps. the decoder sleeps
+renderer resources.
+
+presentation follows video timestamps. when a frame has no presentation
+timestamp, wallr derives its fallback position from the stream's nominal frame
+interval rather than assuming every source runs at 30 fps. the decoder sleeps
 on queue changes while paused or under backpressure instead of polling. startup
 and decoder recovery also wait for queue notifications when preparing a frame.
 each output currently has an independent decoder and queue; identical streams
-are not shared between displays.
-`wallpaper.loop_video` controls looping, and `wallpaper.mute` keeps audio
-muted.
+are not shared between displays. `wallpaper.loop_video` controls looping, and
+`wallpaper.mute` keeps audio muted.
 
 set a per-wallpaper frame-rate ceiling with `--fps`:
 
@@ -45,9 +47,9 @@ wallr set video.mp4 --fps 30
 the supported range is 1 to 240 fps. this caps presentation work; it does not
 change the media's encoded frame rate.
 
-The watchdog and restart behavior is implemented in the daemon, but recovery
-under prolonged system load and on hardware-decoding systems still needs
-runtime validation.
+Watchdog and restart behavior is implemented in the daemon. Recovery under
+prolonged system load and on hardware-decoding systems still requires runtime
+validation; passing unit and CI tests does not replace those checks.
 
 ## theme generation
 
@@ -91,9 +93,14 @@ for hardware issues, try `video.hw_decode: software`. source builds need the
 ffmpeg development libraries for dynamic builds. static builds are optional;
 run `scripts/install-static-ffmpeg.sh` to prepare the pinned static toolchain.
 
-
 ## FFmpeg compatibility
 
-wallr uses `ffmpeg-next` 9.1.0 and `ffmpeg-sys-next` 9.1.1. The `ffmpeg-next` README still describes compatibility through FFmpeg 8.0, but the v9.1.0 upstream CI matrix builds and tests against FFmpeg 9.0 and 9.1. wallr's own release build pins FFmpeg 9.0.1; the Nix flake lock resolves FFmpeg 9.0.2. FFmpeg 9.1 is covered upstream but is not part of wallr's release build matrix yet.
+wallr uses `ffmpeg-next` 9.1.0 and `ffmpeg-sys-next` 9.1.1. The
+`ffmpeg-next` README still describes compatibility through FFmpeg 8.0, but
+the v9.1.0 upstream CI matrix builds and tests against FFmpeg 9.0 and 9.1.
+wallr's static release workflow uses a pinned FFmpeg 9.0.x vcpkg toolchain;
+the Nix flake resolves FFmpeg from its locked nixpkgs revision. FFmpeg 9.1 is
+covered upstream but is not part of wallr's release build matrix yet.
 
-Use a matching FFmpeg 9.0.x development package for the current release build. The FFmpeg command-line tool is also required by the video integration tests.
+Use a matching FFmpeg 9.0.x development package for local dynamic builds. The
+FFmpeg command-line tool is also required by video integration tests.

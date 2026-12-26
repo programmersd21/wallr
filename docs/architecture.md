@@ -52,8 +52,10 @@ consume the pool used by command handling.
 ## live media
 
 gif frames follow their timing metadata. ffmpeg decodes video using a bounded
-frame queue and timestamp-based presentation. old frames may be dropped when
-playback falls behind. requested hardware decoding is reported as active only
+frame queue and timestamp-based presentation. frames with valid presentation
+timestamps are normalized onto the playback timeline; when timestamps are
+missing, wallr derives fallback positions from the stream's nominal frame
+interval. old frames may be dropped when playback falls behind. requested hardware decoding is reported as active only
 after a hardware frame is received. repeated hardware-frame transfer failures
 replace the decoder with software decoding. Visible playback watches frame
 progress and retries a stalled decoder with bounded backoff; three failed
