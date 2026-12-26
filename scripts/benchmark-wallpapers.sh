@@ -335,7 +335,7 @@ announce_latency_comparison() {
     local table=$1
     local wallr_mean awww_mean unit
 
-    unit=$(sed -n 's/.*Mean \\[\\([^]]*\\)\\].*/\\1/p' "$table" | head -n 1)
+    unit=$(sed -n 's/.*Mean \[\([^]]*\)\].*/\1/p' "$table" | head -n 1)
     [[ -n "$unit" ]] || unit="ms"
     wallr_mean=$(awk -F'|' '$2 ~ /wallr/ {print $3; exit}' "$table" | awk '{print $1}')
     awww_mean=$(awk -F'|' '$2 ~ /awww/ {print $3; exit}' "$table" | awk '{print $1}')
