@@ -81,6 +81,8 @@ report_tmp="$report_file.tmp.$$"
 # The override is consumed by both the daemon and its local CLI clients.
 export WALLR_SOCKET="${WALLR_SOCKET:-$XDG_RUNTIME_DIR/wallr-benchmark-$timestamp.sock}"
 awww_namespace="wallr-benchmark-$timestamp"
+wallr_socket_preexisting=0
+[[ -e "$WALLR_SOCKET" ]] && wallr_socket_preexisting=1
 local_cache_dir=$(mktemp -d "${TMPDIR:-/tmp}/wallr-benchmark-cache.XXXXXX")
 # Do not restore the user's last wallpaper into this daemon. A differently
 # sized saved image can initialize wgpu and contaminate static-path memory data.
@@ -96,7 +98,12 @@ cleanup_report() {
         awww kill --namespace "$awww_namespace" >/dev/null 2>&1 || kill "$awww_daemon_pid" 2>/dev/null || true
         wait "$awww_daemon_pid" 2>/dev/null || true
     fi
-    rm -f "$WALLR_SOCKET"
+    if [[ -n "${local_daemon_pid:-}" ]]; then
+        wait "$local_daemon_pid" 2>/dev/null || true
+        if [[ "${wallr_socket_preexisting:-0}" == 0 ]]; then
+            rm -f "$WALLR_SOCKET"
+        fi
+    fi
     if [[ -n "${local_cache_dir:-}" ]]; then
         rm -rf -- "$local_cache_dir"
     fi
@@ -240,8 +247,8 @@ fi
 # restore a cached wallpaper during startup; awww is started with --no-cache,
 # so sampling before sending it the same image would compare an active
 # compositor buffer with an empty daemon rather than equivalent workloads.
-"$wallr_bin" set "$initial_image" --duration 0 --no-theme >/dev/null 2>&1 || true
-awww_img "$initial_image" >/dev/null 2>&1 || true
+"$wallr_bin" set "$initial_image" --duration 0 --no-theme >/dev/null
+awww_img "$initial_image" >/dev/null
 sleep 5
 
 process_row() {
@@ -329,8 +336,6 @@ print_rss_change() {
         'BEGIN { printf "| %s | %s%.1f MiB |\n", program, sign, delta / 1024 }'
 }
 
-# win counters are globals: each round updates them and the final summary
-# tallies them, so "overall comparison" is rounds won, not a metric average.
 announce_latency_comparison() {
     local table=$1
     local wallr_mean awww_mean unit
@@ -409,7 +414,7 @@ echo
 echo "## Same-image request latency"
 echo
 echo "This measures an idempotent request after both daemons already show the image."
-echo " The fastest mean latency wins this round."
+echo "The table reports the measured mean and spread for each command."
 echo
 hot_prepare="$wallr_bin set '${images[0]}' --duration 0 --no-theme && awww img --namespace '$awww_namespace' '${images[0]}'"
 run_table 2 20 "$hot_prepare" \
@@ -420,7 +425,7 @@ echo
 echo "## Static image switching"
 echo
 echo 'Each timed command switches from a different static image with transitions disabled.'
-echo ' The fastest mean latency wins this round.'
+echo 'The table reports the measured mean and spread for each command.'
 echo 'wallr uses `wl_shm` when the output has not used the GPU presentation path; otherwise it preserves the GPU surface protocol for compositor compatibility.'
 echo
 first_alternate=$(alternate_image "${images[0]}")
@@ -435,7 +440,7 @@ echo
 echo "## Distinct-image switching"
 echo
 echo "This measures changing to several different images."
-echo " Each image below is its own round with its own comparison."
+echo "Each image below is measured as a separate workload."
 echo
 for image in "${images[@]}"; do
     echo "### $(basename "$image")"
@@ -454,7 +459,7 @@ if [[ "${BENCHMARK_INCLUDE_ANIMATED:-1}" != 0 && -s "$root_dir/samples/extra.gif
     echo
     echo "Both programs support GIF input. This measures submission latency only;"
     echo "smoothness and steady-state animation cost require a separate profiler."
-    echo " The fastest mean submission wins this round."
+    echo "The table reports command submission measurements only."
     echo
     animated_alternate=$(alternate_image "$root_dir/samples/extra.gif")
     prepare="$wallr_bin set '$animated_alternate' --duration 0 --no-theme && awww img --namespace '$awww_namespace' '$animated_alternate' && sleep 0.75"
@@ -466,8 +471,8 @@ fi
 # End any live animated workload before taking the resident-state sample.
 # Otherwise the report measures the decoder, staging buffers, and live player
 # by design rather than settled daemon idle state.
-"$wallr_bin" set "$initial_image" --duration 0 --no-theme >/dev/null 2>&1 || true
-awww_img "$initial_image" >/dev/null 2>&1 || true
+"$wallr_bin" set "$initial_image" --duration 0 --no-theme >/dev/null
+awww_img "$initial_image" >/dev/null
 sleep 3
 echo
 echo "## Post-workload resident state"
