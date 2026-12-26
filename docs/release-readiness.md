@@ -3,7 +3,7 @@
 status recorded: 2026-12-26  
 repository: `programmersd21/wallr`  
 baseline: `de04fdf67c8eb9d94c9cc4f771404f0f5088d072`  
-current code audit head: `c19862e4952a655b2c46260a923bf10adcbbd900`
+current code audit head: `7becceefdfbcc3db86e701b70075324e9e51d780`
 
 this checklist records what has actually been validated for 0.12.0. a green
 ci run is necessary, but it does not establish compositor, gpu, decoder-driver,
@@ -30,15 +30,16 @@ or long-duration playback reliability.
 
 ### nix and packaging
 
-- [x] run `nix flake check` on a supported linux nix environment.
-- [x] run `nix build` and verify the resulting client and daemon binaries.
+- [x] `nix flake check` passed on x86_64-linux with the refreshed flake inputs.
+- [x] `nix build --no-link --print-out-paths` passed, including the workspace test suite. the resulting `wallr` and `wallr-daemon` both report 0.12.0.
 - [x] test the nix-installed daemon in a real wayland session, including runtime
       library discovery and ffmpeg loading.
 - [x] verify the release archive build, binary contents, hardware-decoder
       capabilities, and checksums through the release workflow before tagging.
 
-the flake enables package checks and includes ffmpeg in the test environment,
-but this is configuration, not proof that an actual nix build succeeded.
+the first package build found that `zstd-sys` could not locate `libzstd.pc`.
+the flake now includes `pkgs.zstd`, and the subsequent package build and tests
+passed. runtime validation still depends on a real wayland session.
 
 ### wayland, gpu, and media runtime
 
