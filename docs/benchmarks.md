@@ -50,5 +50,6 @@ record rss, cpu ticks, thread count, open file descriptors, and per-output
 playback details. supply multiple `--media` arguments to switch between files.
 the default run lasts 2 hours and samples every 30 seconds. use
 `--duration 14400` for an optional 4-hour check after major playback changes;
-`--duration` and `--interval` can also shorten a local diagnostic run. the script requires a running wayland daemon and does not create
-virtual outputs, so multi-output checks need compositor-provided outputs.
+`--duration` and `--interval` can also shorten a local diagnostic run. the
+script requires a running wayland daemon and does not create virtual outputs,
+so multi-output checks need compositor-provided outputs.
