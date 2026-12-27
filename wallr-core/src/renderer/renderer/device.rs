@@ -817,7 +817,7 @@ impl Renderer {
         // queue is the documented way to surface them without needing a
         // runtime (reload runs on a blocking thread, selection may run on an
         // async worker - neither can block_on).
-        let mut future = Box::pin(scope.pop());
+        let mut future = std::pin::pin!(scope.pop());
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
         let error = loop {
