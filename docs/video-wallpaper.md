@@ -35,6 +35,24 @@ gpu textures, or per-output renderer resources. large frame allocations use
 the allocator's mmap path (threshold tuned at startup), so freed frames
 return to the OS instead of lingering in the heap.
 
+decoded frames are downscaled decoder-side (swscale, fast bilinear) to fit
+the target output's pixel size before they are queued or uploaded, so a 4k
+source on a 1080p monitor costs 1080p queue/texture memory instead of 4k;
+aspect ratio is preserved and frames are never upscaled. the decode itself
+still runs at source resolution (that is what the bitstream contains), and
+hardware-downloaded frames keep their native size because scaling them would
+need the cpu copies hardware decoding exists to avoid. on resolution or
+scale changes the scaler rebuilds for the new size; decoders are not shared
+between outputs, so each output adapts independently.
+
+backend notes: vaapi is used when the device actually produces hardware
+frames (reported active only then, with software fallback). drm prime /
+dma-buf zero-copy sharing and vulkan video were evaluated and not integrated:
+dma-buf import of vaapi surfaces depends on modifier/format negotiation per
+driver, and vulkan video adds a second decode stack for no measured gain on
+the hardware wallr targets; both would need per-driver validation this
+project cannot do in ci. software decoding remains the reliable baseline.
+
 presentation follows video timestamps. when a frame has no presentation
 timestamp, wallr derives its fallback position from the stream's nominal frame
 interval rather than assuming every source runs at 30 fps. the decoder sleeps

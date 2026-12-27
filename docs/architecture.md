@@ -54,6 +54,11 @@ consume the pool used by command handling.
 
 ## live media
 
+on niri, a small worker thread consumes the compositor event stream
+(`$NIRI_SOCKET`, spawned only when that variable is set) and applies
+per-workspace wallpapers through the daemon's own ipc socket, reusing the
+normal set/transition path.
+
 gif frames follow their timing metadata. decoded gif frames live in a
 byte-budgeted cache (32 mib; compressed-cache and decoded-memory limits are
 separate) and larger animations stream-decode their tail on demand. ffmpeg

@@ -42,6 +42,14 @@ impl Daemon {
         })?;
         let socket_identity = socket.identity();
 
+        // niri workspace switching is opt-in by environment: only niri
+        // sessions export NIRI_SOCKET, everywhere else this is a no-op and
+        // per-output wallpapers behave exactly as before.
+        if std::env::var_os("NIRI_SOCKET").is_some_and(|v| !v.is_empty()) {
+            let niri_handle = tokio::runtime::Handle::current();
+            crate::niri::spawn(niri_handle, self.config_path.clone(), socket_path.clone());
+        }
+
         let conn = Connection::connect_to_env()
             .map_err(|e| DaemonError::StartError(format!("failed to connect to wayland: {e:?}")))?;
         let backend = conn.backend();

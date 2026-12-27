@@ -15,6 +15,7 @@ wallr doctor
 - [compositor support](compositor-support.md)
 - [theme providers](matugen-integration.md)
 - [video](video-wallpaper.md)
+- [niri workspaces](niri-workspaces.md)
 - [benchmarks](benchmarks.md)
 - [static ffmpeg setup](../scripts/install-static-ffmpeg.sh)
 - [architecture](architecture.md)

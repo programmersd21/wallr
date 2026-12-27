@@ -441,12 +441,34 @@ fn copy_packed_rows(
 /// conversion and reducing queued/uploaded frame bytes versus RGBA. the gpu
 /// does the actual YUV -> RGB in `nv12_to_rgb.wgsl`.
 fn scaler_needs_rebuild(
-    current: Option<(ffmpeg::format::Pixel, u32, u32)>,
+    current: Option<(ffmpeg::format::Pixel, u32, u32, u32, u32)>,
     src_format: ffmpeg::format::Pixel,
     width: u32,
     height: u32,
+    dest_width: u32,
+    dest_height: u32,
 ) -> bool {
-    current != Some((src_format, width, height))
+    current != Some((src_format, width, height, dest_width, dest_height))
+}
+
+/// fit `width`x`height` inside `max_width`x`max_height` preserving aspect,
+/// never upscaling. a zero max means "no limit". results are rounded down
+/// to even dimensions (NV12 subsampling) with a floor of 2.
+pub(crate) fn scaled_dimensions(
+    width: u32,
+    height: u32,
+    max_width: u32,
+    max_height: u32,
+) -> (u32, u32) {
+    if max_width == 0 || max_height == 0 || (width <= max_width && height <= max_height) {
+        return (width, height);
+    }
+    let scale = (max_width as f64 / width as f64).min(max_height as f64 / height as f64);
+    let even_down = |v: f64| -> u32 { ((v as u32) & !1).max(2) };
+    (
+        even_down(width as f64 * scale),
+        even_down(height as f64 * scale),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -454,13 +476,22 @@ fn convert_frame(
     src_frame: &ffmpeg::frame::Video,
     decoded_frame: &ffmpeg::frame::Video,
     scaler: &mut Option<ffmpeg::software::scaling::Context>,
-    scaler_src: &mut Option<(ffmpeg::format::Pixel, u32, u32)>,
+    scaler_src: &mut Option<(ffmpeg::format::Pixel, u32, u32, u32, u32)>,
     converted_frame: &mut ffmpeg::frame::Video,
     width: u32,
     height: u32,
+    max_width: u32,
+    max_height: u32,
     decoder: &ffmpeg::codec::decoder::Video,
 ) -> VideoResult<VideoFrameData> {
-    if src_frame.format() == ffmpeg::format::Pixel::NV12 {
+    // decoder-side downscale to the target output: a 4k frame headed for a
+    // 1080p surface stays 4k through decode, but queue/upload/texture memory
+    // is the 1080p size. never upscales; aspect is preserved.
+    let (dest_width, dest_height) = scaled_dimensions(width, height, max_width, max_height);
+    if src_frame.format() == ffmpeg::format::Pixel::NV12
+        && dest_width == width
+        && dest_height == height
+    {
         // already NV12 (the usual result of a hw download): just copy planes.
         let color_space = match decoded_frame.color_space() {
             ffmpeg::color::Space::Unspecified => decoder.color_space(),
@@ -482,20 +513,20 @@ fn convert_frame(
         // rebuild the scaler when the source format *or size* changes - it's
         // not cheap to construct, but reusing a scaler built for other
         // dimensions fails every conversion after a mid-stream resize.
-        if scaler_needs_rebuild(*scaler_src, src_format, width, height) {
+        if scaler_needs_rebuild(*scaler_src, src_format, width, height, dest_width, dest_height) {
             *scaler = Some(
                 ffmpeg::software::scaling::context::Context::get(
                     src_format,
                     width,
                     height,
                     ffmpeg::format::Pixel::NV12,
-                    width,
-                    height,
+                    dest_width,
+                    dest_height,
                     ffmpeg::software::scaling::Flags::FAST_BILINEAR,
                 )
                 .map_err(|e| VideoError::FormatConversionFailed(e.into()))?,
             );
-            *scaler_src = Some((src_format, width, height));
+            *scaler_src = Some((src_format, width, height, dest_width, dest_height));
             // the destination frame still carries the previous size/format;
             // swscale rejects it with "Output changed" until it reallocates.
             *converted_frame = ffmpeg::frame::Video::empty();

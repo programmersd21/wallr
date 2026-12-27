@@ -13,6 +13,21 @@ impl VideoDecoder {
         preload_frames: usize,
         loop_video: bool,
     ) -> VideoResult<Self> {
+        Self::with_preload_scaled(path, hw_accel, preload_frames, loop_video, 0, 0)
+    }
+
+    /// like `with_preload`, but decoded frames are downscaled decoder-side
+    /// to fit inside `max_width`x`max_height` (0 = no limit, never upscale).
+    /// this bounds queue and GPU texture memory by the target output rather
+    /// than the source resolution.
+    pub fn with_preload_scaled<P: AsRef<Path>>(
+        path: P,
+        hw_accel: HwAccel,
+        preload_frames: usize,
+        loop_video: bool,
+        max_width: u32,
+        max_height: u32,
+    ) -> VideoResult<Self> {
         let path = path.as_ref().to_path_buf();
 
         ensure_ffmpeg_init()?;
@@ -77,6 +92,8 @@ impl VideoDecoder {
                     fallback_clone,
                     max_output_fps_clone,
                     loop_video,
+                    max_width,
+                    max_height,
                 );
                 let used = match used {
                     Ok(used) => used,
@@ -376,6 +393,8 @@ impl VideoDecoder {
         fallback_occurred: Arc<AtomicBool>,
         max_output_fps: Arc<AtomicU32>,
         loop_video: bool,
+        max_width: u32,
+        max_height: u32,
     ) -> VideoResult<HwAccel> {
         let mut ictx = ffmpeg::format::input(&path).map_err(|e| VideoError::FileOpen {
             path: path.clone(),
@@ -433,7 +452,7 @@ impl VideoDecoder {
         let mut scaler: Option<ffmpeg::software::scaling::Context> = None;
         // (format, width, height): a mid-stream size change with the same
         // pixel format must also rebuild the scaler (#14).
-        let mut scaler_src: Option<(ffmpeg::format::Pixel, u32, u32)> = None;
+        let mut scaler_src: Option<(ffmpeg::format::Pixel, u32, u32, u32, u32)> = None;
 
         // local decode-thread state. the atomics above are the only things
         // shared with the outside world.
@@ -850,6 +869,8 @@ impl VideoDecoder {
                         &mut converted_frame,
                         width,
                         height,
+                        max_width,
+                        max_height,
                         &decoder,
                     ) {
                         Ok(data) => data,
@@ -859,10 +880,12 @@ impl VideoDecoder {
                         }
                     };
 
+                    let (frame_width, frame_height) =
+                        scaled_dimensions(width, height, max_width, max_height);
                     let video_frame = VideoFrame {
                         data,
-                        width,
-                        height,
+                        width: frame_width,
+                        height: frame_height,
                         // absolute timeline: the scheduler compares against
                         // its own monotonic clock, seam included.
                         pts: loop_offset.saturating_add(pts_duration),

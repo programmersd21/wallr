@@ -10,6 +10,9 @@ wallpaper:
   monitors: []
   loop_video: true
   mute: true
+  workspaces:
+    - name: code
+      file: ~/Pictures/code.jpg
 
 theme:
   provider: matugen

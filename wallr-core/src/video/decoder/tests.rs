@@ -881,3 +881,24 @@ fn accepts_8k_frames_but_rejects_unbounded_allocations() {
     assert!(validate_video_dimensions(16_384, 16_384).is_err());
     assert!(validate_video_dimensions(20_000, 1).is_err());
 }
+
+#[test]
+fn scaled_dimensions_fits_preserves_aspect_and_never_upscales() {
+    assert_eq!(scaled_dimensions(3840, 2160, 1920, 1080), (1920, 1080));
+    assert_eq!(scaled_dimensions(1280, 720, 1920, 1080), (1280, 720));
+    assert_eq!(scaled_dimensions(3840, 2160, 0, 0), (3840, 2160));
+    assert_eq!(scaled_dimensions(3840, 2160, 0, 1080), (3840, 2160));
+    assert_eq!(scaled_dimensions(1920, 1080, 1280, 1280), (1280, 720));
+    // odd sources round down to even NV12 dimensions
+    assert_eq!(scaled_dimensions(1919, 1079, 960, 540), (960, 538));
+    assert_eq!(scaled_dimensions(2, 2, 1, 1), (2, 2));
+}
+
+#[test]
+fn scaled_decoder_produces_target_sized_frames() {
+    let (_temp, path) = make_test_video().expect("ffmpeg must generate the video fixture");
+    let decoder = VideoDecoder::with_preload_scaled(&path, HwAccel::Software, 2, false, 32, 32)
+        .expect("decoder");
+    let frame = wait_for_frame(&decoder, Duration::from_secs(5)).expect("scaled frame");
+    assert_eq!((frame.width, frame.height), (32, 32));
+}

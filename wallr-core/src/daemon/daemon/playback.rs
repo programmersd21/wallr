@@ -652,6 +652,8 @@ impl RenderState {
                 self.hw_accel,
                 self.preload_frames,
                 self.loop_video,
+                self.current_width,
+                self.current_height,
                 // Allow slow software decoders a fair window to produce the
                 // first frame before falling back to a black start.
                 std::time::Duration::from_secs(5),

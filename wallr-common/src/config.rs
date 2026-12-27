@@ -36,6 +36,10 @@ pub struct WallpaperConfig {
     pub mode: ScalingMode,
     #[serde(default)]
     pub monitors: Vec<MonitorConfig>,
+    /// per-workspace assignments (niri only; matched by stable workspace id
+    /// or by name when the workspace is named).
+    #[serde(default)]
+    pub workspaces: Vec<WorkspaceWallpaper>,
     #[serde(default = "default_true")]
     pub loop_video: bool,
     #[serde(default = "default_true")]
@@ -48,6 +52,7 @@ impl Default for WallpaperConfig {
             default: None,
             mode: ScalingMode::Fill,
             monitors: vec![],
+            workspaces: vec![],
             loop_video: true,
             mute: true,
         }
@@ -92,6 +97,18 @@ pub struct MonitorConfig {
     pub name: String,
     #[serde(default)]
     pub file: Option<String>,
+}
+
+/// one niri workspace's wallpaper. match by `name` for named workspaces
+/// (stable across restarts) or by numeric `id` (stable within a niri
+/// session). when both are set, name wins.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceWallpaper {
+    #[serde(default)]
+    pub id: Option<u64>,
+    #[serde(default)]
+    pub name: Option<String>,
+    pub file: String,
 }
 
 /// which tool generates the colour theme. matugen is the default.

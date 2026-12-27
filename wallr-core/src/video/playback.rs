@@ -35,6 +35,8 @@ struct PlaybackSource {
     hw_accel: HwAccel,
     preload_frames: usize,
     loop_video: bool,
+    max_width: u32,
+    max_height: u32,
     max_fps: Option<u32>,
 }
 
@@ -84,6 +86,8 @@ impl VideoPlayback {
             hw_accel,
             preload_frames,
             loop_video,
+            0,
+            0,
             Duration::from_millis(0),
             |_| Ok(()),
         )?;
@@ -93,18 +97,28 @@ impl VideoPlayback {
     /// opens the decoder, hands metadata to `validate` (which may reject the
     /// video), then waits up to `first_frame_timeout` for a first frame.
     /// a timeout is only a warning - playback can start blank and catch up.
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare<F>(
         path: &Path,
         hw_accel: HwAccel,
         preload_frames: usize,
         loop_video: bool,
+        max_width: u32,
+        max_height: u32,
         first_frame_timeout: Duration,
         validate: F,
     ) -> Result<PreparedVideoPlayback, crate::video::error::VideoError>
     where
         F: FnOnce(&VideoMetadata) -> Result<(), crate::video::error::VideoError>,
     {
-        let decoder = VideoDecoder::with_preload(path, hw_accel, preload_frames, loop_video)?;
+        let decoder = VideoDecoder::with_preload_scaled(
+            path,
+            hw_accel,
+            preload_frames,
+            loop_video,
+            max_width,
+            max_height,
+        )?;
         let metadata = decoder.metadata().clone();
         validate(&metadata)?;
         let deadline = Instant::now() + first_frame_timeout;
@@ -133,6 +147,8 @@ impl VideoPlayback {
                 hw_accel,
                 preload_frames,
                 loop_video,
+                max_width,
+                max_height,
                 max_fps: None,
             },
         })
@@ -322,11 +338,13 @@ impl VideoPlayback {
         })?;
         let was_paused = self.is_paused();
         let position = self.position().unwrap_or(Duration::ZERO);
-        let mut decoder = VideoDecoder::with_preload(
+        let mut decoder = VideoDecoder::with_preload_scaled(
             &source.path,
             source.hw_accel,
             source.preload_frames,
             source.loop_video,
+            source.max_width,
+            source.max_height,
         )?;
         decoder.set_max_output_fps(source.max_fps);
         if !position.is_zero() {
@@ -576,6 +594,8 @@ mod tests {
             HwAccel::Software,
             2,
             true,
+            0,
+            0,
             Duration::from_secs(2),
             |_| Ok(()),
         )

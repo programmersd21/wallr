@@ -21,6 +21,7 @@ pub mod effects;
 pub mod history;
 pub mod ipc;
 pub mod mask;
+pub mod niri;
 pub mod renderer;
 pub mod shader;
 pub mod theme;

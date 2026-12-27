@@ -13,6 +13,16 @@
   daemon; a shader that fails to compile keeps its previous working pipeline
   and reports diagnostics instead of interrupting playback.
 
+### added
+
+- niri workspace wallpapers: assign a wallpaper per niri workspace
+  (`wallpaper.workspaces` by name or session id) and wallr switches
+  automatically on workspace activation via niri's event stream. inert on
+  other compositors. see `docs/niri-workspaces.md`.
+- monitor-aware video scaling: decoded frames are downscaled decoder-side
+  to the target output size before queueing/upload, so a 4k source on a
+  1080p monitor costs 1080p frame memory. aspect preserved, never upscaled.
+
 ### performance
 
 - video frame queues are now capped at 128 MiB of decoded data per decoder
