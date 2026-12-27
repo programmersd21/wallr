@@ -72,6 +72,19 @@ use `-` as the path to read an image from standard input. input is limited to
 it after the command exits. the cache prunes oldest files above 1 gib. see the
 [transition reference](effects-reference.md) for effect names and behavior.
 
+## custom effects
+
+```sh
+wallr effects list                    # built-in transitions + discovered custom effects
+wallr effects validate ./mine.wgsl    # parse and validate one shader file
+wallr effects reload                  # recompile custom effects in the running daemon
+```
+
+custom effects live in `$XDG_CONFIG_HOME/wallr/effects/` (usually
+`~/.config/wallr/effects/`) and are selected by filename like any built-in:
+`wallr set <path> --effect <shader-name>`. see
+[custom WGSL effects](custom-effects.md) for the shader interface.
+
 ## daemon
 
 `wallr daemon` starts `wallr-daemon` and waits for it to exit. for direct use:

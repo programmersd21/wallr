@@ -47,3 +47,11 @@ wallr set ~/Pictures/wallpaper.png -e wipe -a 45
 wallr set ~/Pictures/wallpaper.png -e liquid_warp -a 1.5
 wallr set ~/Pictures/wallpaper.png --duration 0 --no-theme
 ```
+
+## custom WGSL effects
+
+any `.wgsl` fragment shader in `$XDG_CONFIG_HOME/wallr/effects/` is also a
+transition, selected by its filename. custom effects take no transition
+parameters (`--effect` only); everything else (duration, scaling, monitors)
+works as usual. see [custom WGSL effects](custom-effects.md) for the
+interface, and `samples/effects/` for working examples.

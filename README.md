@@ -31,11 +31,26 @@ wallr is designed around shared rendering resources, independent output state, a
 - timestamp-based video playback with pause, resume, and seeking
 - configurable frame-rate limits
 - fill, fit, stretch, center, and tile scaling modes
-- gpu-accelerated transitions and image effects
-- multiple outputs, hotplug handling, and per-output wallpaper state
+- gpu-accelerated transitions, image effects, and your own custom WGSL effects (drop a shader in `~/.config/wallr/effects/`, no rebuild)
+- multiple outputs, hotplug handling, and per-output or per-workspace (niri/hyprland) wallpaper state
+- monitor-aware video: decoded frames are downscaled to each output's size before queueing and upload
 - optional matugen, wallust, and pywal integration
 - wallpaper history and restoration
 - daemon and ipc-based cli
+
+## what's new in 0.13.0
+
+- **custom WGSL effects** — write one fragment shader, put it in
+  `~/.config/wallr/effects/`, select it with `--effect <name>`. validate and
+  hot-reload it with `wallr effects validate|reload`. see
+  [custom effects](docs/custom-effects.md) and the examples in
+  `samples/effects/`.
+- **per-workspace wallpapers** on niri and hyprland — a different wallpaper
+  per workspace, switched automatically as you move between them. see
+  [workspace wallpapers](docs/workspace-wallpapers.md).
+- **monitor-aware video scaling** — a 4k source on a 1080p monitor is
+  downscaled decoder-side, so frame memory tracks the monitor, not the
+  source. video queues are byte-capped at 128 mib per decoder.
 
 ## installation
 
@@ -285,11 +300,13 @@ when reporting a bug, include your compositor and driver versions, the output of
 - [compositor support](docs/compositor-support.md)
 - [video and animated wallpapers](docs/video-wallpaper.md)
 - [transitions and effects](docs/effects-reference.md)
+- [custom WGSL effects](docs/custom-effects.md)
+- [workspace wallpapers](docs/workspace-wallpapers.md)
 - [cookbook](docs/cookbook.md)
 - [matugen integration](docs/matugen-integration.md)
 - [architecture](docs/architecture.md)
 - [benchmarks and methodology](docs/benchmarks.md)
-- [release readiness](docs/release-readiness.md)
+- [0.13.0 release readiness](docs/release-readiness.md)
 - [changelog](CHANGELOG.md)
 
 ## contributing

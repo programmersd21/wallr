@@ -13,6 +13,11 @@ wallr set ~/Pictures/wallpaper.png -e wipe -a 45 -d 800ms
 # target one output
 wallr set ~/Pictures/wallpaper.png --monitor DP-1
 
+# your own transition shader (see docs/custom-effects.md)
+wallr effects validate ~/.config/wallr/effects/aurora-reveal.wgsl
+wallr set ~/Pictures/wallpaper.png --effect aurora-reveal
+wallr effects reload   # after editing a shader the daemon already loaded
+
 # control live playback
 wallr ipc pause
 wallr ipc resume
