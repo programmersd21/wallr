@@ -8,6 +8,9 @@ images, gifs, and videos for wayland compositors.
 
 [demo](#demo) · [documentation](docs/README.md) · [contributing](CONTRIBUTING.md)
 
+[![release](https://img.shields.io/github/v/release/programmersd21/wallr)](https://github.com/programmersd21/wallr/releases)
+[![license](https://img.shields.io/github/license/programmersd21/wallr)](LICENSE)
+
 </div>
 
 ## demo
@@ -38,17 +41,17 @@ wallr is designed around shared rendering resources, independent output state, a
 - wallpaper history and restoration
 - daemon and ipc-based cli
 
-## what's new in 0.13.0
+## ✨ what's new in 0.13.0
 
-- **custom WGSL effects** — write one fragment shader, put it in
+- **custom WGSL effects:** write one fragment shader, put it in
   `~/.config/wallr/effects/`, select it with `--effect <name>`. validate and
   hot-reload it with `wallr effects validate|reload`. see
   [custom effects](docs/custom-effects.md) and the examples in
   `samples/effects/`.
-- **per-workspace wallpapers** on niri and hyprland — a different wallpaper
-  per workspace, switched automatically as you move between them. see
+- **per-workspace wallpapers:** a different wallpaper per workspace on niri
+  and hyprland, switched automatically as you move between them. see
   [workspace wallpapers](docs/workspace-wallpapers.md).
-- **monitor-aware video scaling** — a 4k source on a 1080p monitor is
+- **monitor-aware video scaling:** a 4k source on a 1080p monitor is
   downscaled decoder-side, so frame memory tracks the monitor, not the
   source. video queues are byte-capped at 128 mib per decoder.
 
@@ -94,12 +97,16 @@ cargo install wallr
 
 cargo builds link against system ffmpeg. you'll need rust 1.90 or newer, ffmpeg development libraries (`libavcodec`, `libavformat`, `libavutil`, and `libswscale`), wayland development files, `pkg-config`, and `libclang`.
 
-## quick start
+## 🚀 quick start
 
 ```sh
+# static image
 wallr set ~/Pictures/wallpaper.jpg
+# looping video, capped at 30 fps
 wallr set ~/Videos/loop.mp4 --fps 30
+# image with a transition
 wallr set ~/Pictures/wallpaper.jpg --effect grow --duration 850ms
+# inspect your setup
 wallr monitor list
 wallr ipc info
 ```
@@ -293,7 +300,7 @@ see [architecture](docs/architecture.md) for more details.
 
 when reporting a bug, include your compositor and driver versions, the output of `wallr doctor`, and relevant daemon logs.
 
-## documentation
+## 📚 documentation
 
 - [cli reference](docs/cli-reference.md)
 - [configuration reference](docs/config-reference.md)
