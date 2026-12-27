@@ -148,12 +148,45 @@ pub fn spawn(handle: tokio::runtime::Handle, config_path: Option<PathBuf>, wallr
     }
 }
 
+/// config assignments cached by file mtime: one stat syscall per event
+/// instead of a full read+parse, so hot workspace-switch paths stay cheap
+/// while edits still take effect without a daemon restart.
+pub(crate) struct AssignmentsCache {
+    path: Option<PathBuf>,
+    mtime: Option<std::time::SystemTime>,
+    assignments: Vec<wallr_common::config::WorkspaceWallpaper>,
+    loaded: bool,
+}
+
+impl AssignmentsCache {
+    pub(crate) fn new(path: Option<PathBuf>) -> Self {
+        Self {
+            path,
+            mtime: None,
+            assignments: Vec::new(),
+            loaded: false,
+        }
+    }
+
+    pub(crate) fn refresh(&mut self) -> &[wallr_common::config::WorkspaceWallpaper] {
+        let mtime = self
+            .path
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .and_then(|m| m.modified().ok());
+        if !self.loaded || mtime != self.mtime {
+            self.assignments = load_assignments(&self.path);
+            self.mtime = mtime;
+            self.loaded = true;
+        }
+        &self.assignments
+    }
+}
+
 fn load_assignments(
     config_path: &Option<PathBuf>,
 ) -> Vec<wallr_common::config::WorkspaceWallpaper> {
-    // re-read on each relevant event: workspace switches are human-paced,
-    // and this keeps `wallr config set` edits effective without a daemon
-    // restart or a config-watcher thread.
+    // called only when the config mtime changes (see AssignmentsCache).
     match crate::config::load_config(config_path.as_deref()) {
         Ok(config) => config.wallpaper.workspaces,
         Err(error) => {
@@ -167,16 +200,15 @@ fn load_assignments(
 /// daemon's own IPC socket. shared by the niri and hyprland workers.
 pub(crate) fn apply_for_state(
     handle: &tokio::runtime::Handle,
-    config_path: &Option<PathBuf>,
+    assignments: &[wallr_common::config::WorkspaceWallpaper],
     wallr_socket: &std::path::Path,
     state: &HashMap<u64, WorkspaceInfo>,
     applied: &mut HashMap<String, (u64, String)>,
 ) {
-    let assignments = load_assignments(config_path);
     if assignments.is_empty() {
         return;
     }
-    for (output, ws_id, file) in plan_applies(state, &assignments, applied) {
+    for (output, ws_id, file) in plan_applies(state, assignments, applied) {
         let expanded = match crate::config::expand_path(&file) {
             Ok(path) => path,
             Err(_) => continue,
@@ -218,6 +250,7 @@ fn run(handle: tokio::runtime::Handle, config_path: Option<PathBuf>, wallr_socke
     };
     let mut state: HashMap<u64, WorkspaceInfo> = HashMap::new();
     let mut applied: HashMap<String, (u64, String)> = HashMap::new();
+    let mut assignments_cache = AssignmentsCache::new(config_path);
 
     'connect: loop {
         let stream = match UnixStream::connect(&socket) {
@@ -255,7 +288,8 @@ fn run(handle: tokio::runtime::Handle, config_path: Option<PathBuf>, wallr_socke
                     }
                 }
             }
-            apply_for_state(&handle, &config_path, &wallr_socket, &state, &mut applied);
+            let assignments = assignments_cache.refresh();
+            apply_for_state(&handle, assignments, &wallr_socket, &state, &mut applied);
         }
         // stream ended (compositor restart or disconnect): state will be
         // rebuilt from the initial WorkspacesChanged on reconnect; forget

@@ -26,6 +26,9 @@
 
 ### performance
 
+- workspace switching is instant and cheap: hyprland fast-path events skip
+  the monitors re-query, config assignments are mtime-cached, and applies
+  use zero-duration sets (theming still follows each workspace wallpaper).
 - video frame queues are now capped at 128 MiB of decoded data per decoder
   (byte-checked before a frame is accepted), down from 256 MiB, with the
   memory accounting documented in `docs/video-wallpaper.md`.

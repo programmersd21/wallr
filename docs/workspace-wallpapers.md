@@ -20,8 +20,12 @@ wallpaper:
 ```
 
 a name match wins over an id match. workspaces without an assignment keep
-whatever the output already shows. assignments are re-read on each workspace
-switch, so edits take effect without restarting the daemon.
+whatever the output already shows. assignments are cached and re-read only when the config file changes, and
+switches are applied instantly (no transition), so flipping between
+workspaces feels immediate. theming follows the wallpaper like a normal
+set: with a theme provider configured, colors regenerate for the workspace
+you land on; with `theme.provider: none` external tools (e.g. ml4w) stay in
+charge. assignment edits take effect without restarting the daemon.
 
 how it works: on niri the daemon consumes the event stream
 (`{"Action":"EventStream"}` on `$NIRI_SOCKET`), which sends the full
