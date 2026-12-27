@@ -25,6 +25,8 @@ pub enum Effect {
     Tracing(TransitionParams),
     CharacterTrace(TransitionParams),
     Colony(TransitionParams),
+    /// A WGSL transition stored in `$XDG_CONFIG_HOME/wallr/effects`.
+    Custom(String),
 }
 
 /// shared params for the shader-driven transitions: how strong the effect is
@@ -107,6 +109,7 @@ impl<'de> Deserialize<'de> for Effect {
                     "colony" | "organic_colony" | "organic-colony" => {
                         Ok(Effect::Colony(TransitionParams::default()))
                     }
+                    value if is_custom_effect_name(value) => Ok(Effect::Custom(value.to_string())),
                     _ => Err(E::custom(format!("unknown effect type: {}", value))),
                 }
             }
@@ -147,6 +150,11 @@ impl<'de> Deserialize<'de> for Effect {
                     }
                     "colony" | "organic_colony" | "organic-colony" => {
                         Ok(Effect::Colony(map.next_value()?))
+                    }
+                    "custom" => Ok(Effect::Custom(map.next_value()?)),
+                    key if is_custom_effect_name(key) => {
+                        let _: serde::de::IgnoredAny = map.next_value()?;
+                        Ok(Effect::Custom(key.to_string()))
                     }
                     _ => Err(serde::de::Error::custom(format!(
                         "unknown effect type: {}",
@@ -700,6 +708,17 @@ pub fn compute_effect_uniforms(effect: &Effect, progress: f32) -> EffectUniforms
             direction: [0.0, 0.0],
             easing: easing_index(&params.easing),
         },
+        Effect::Custom(_) => EffectUniforms {
+            effect_type: 0,
+            progress,
+            param_a: 0.0,
+            param_b: 0.0,
+            param_c: 0.0,
+            param_d: 0.0,
+            origin: [0.5, 0.5],
+            direction: [0.0, 0.0],
+            easing: 0,
+        },
     }
 }
 
@@ -794,8 +813,43 @@ pub fn effect_from_name(name: &str) -> Option<Effect> {
             3 => Effect::Grow(GrowParams::default()),
             _ => Effect::Outer(OuterParams::default()),
         },
+        _ if is_custom_effect_name(name) => Effect::Custom(name.to_string()),
         _ => return None,
     })
+}
+
+/// custom effect identifiers are lowercase filename stems, not paths.
+pub fn is_custom_effect_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name.as_bytes()[0].is_ascii_lowercase()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        && !name.ends_with('-')
+        && !name.contains("--")
+        && !matches!(
+            name,
+            "simple"
+                | "left"
+                | "right"
+                | "top"
+                | "bottom"
+                | "center"
+                | "any"
+                | "random"
+                | "liquid-glass"
+                | "cross-zoom"
+                | "rgb-glitch"
+                | "liquid-warp"
+                | "light-sweep"
+                | "mosaic-dissolve"
+                | "ripple-wipe"
+                | "edge-trace"
+                | "character-trace"
+                | "organic-colony"
+        )
+        && !effect_names().contains(&name)
 }
 
 /// canonical effect names. directional and convenience aliases (`simple`,
@@ -974,6 +1028,7 @@ pub fn apply_effect_overrides(effect: &mut Effect, o: &EffectOverrides) {
                 p.intensity = amp;
             }
         }
+        Effect::Custom(_) => {}
     }
 }
 
@@ -1040,11 +1095,17 @@ mod tests {
     }
 
     #[test]
-    fn removed_effects_no_longer_resolve() {
-        // old names from before the effect set was trimmed - they must not
-        // come back to life through an alias by accident.
+    fn removed_effects_no_longer_resolve_as_builtins() {
+        // old transition names are gone as built-ins; a well-formed name can
+        // still be a user-supplied custom effect, malformed ones cannot.
         for name in ["blur", "zoom", "pixelate", "ripple", "dissolve", "shader"] {
-            assert_eq!(effect_from_name(name), None);
+            assert!(
+                matches!(effect_from_name(name), Some(Effect::Custom(_))),
+                "{name}"
+            );
+        }
+        for name in ["Blur", "../x", "a--b", "-x", "x-", "", "has space", "a/b"] {
+            assert_eq!(effect_from_name(name), None, "{name}");
         }
     }
 

@@ -4,7 +4,9 @@ use anyhow::Result;
 use clap::{CommandFactory, FromArgMatches};
 use colored::Colorize;
 use tracing_subscriber::EnvFilter;
-use wallr_common::cli::{Commands, ConfigCommands, EffectArgs, IpcCommands, WallrCli};
+use wallr_common::cli::{
+    Commands, ConfigCommands, EffectArgs, EffectsCommands, IpcCommands, WallrCli,
+};
 use wallr_common::config::{self, WallrConfig};
 use wallr_common::effect::{Effect, FadeParams};
 use wallr_core::ipc::{IpcCommand, IpcResponse, send_ipc_command};

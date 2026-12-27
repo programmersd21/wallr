@@ -1,5 +1,18 @@
 # changelog
 
+## [0.13.0] - 2026-12-27
+
+### added
+
+- custom WGSL transition effects: drop a `.wgsl` fragment shader (`fs_main`)
+  into `$XDG_CONFIG_HOME/wallr/effects/` and select it by filename with
+  `--effect <name>`. no manifests, no rebuild. see `docs/custom-effects.md`
+  and the working examples in `samples/effects/`.
+- `wallr effects list`, `wallr effects validate <file>` and
+  `wallr effects reload`. reload recompiles custom shaders in the running
+  daemon; a shader that fails to compile keeps its previous working pipeline
+  and reports diagnostics instead of interrupting playback.
+
 ## [0.12.0] - 2026-12-26
 
 ### fixed

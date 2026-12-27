@@ -113,6 +113,24 @@ impl EffectArgs {
             return Err(format!("unknown effect '{name}'"));
         }
 
+        if self.effect.as_deref().is_some_and(|name| {
+            matches!(
+                crate::effect::effect_from_name(name),
+                Some(Effect::Custom(_))
+            )
+        }) && (self.origin.is_some()
+            || self.direction.is_some()
+            || self.angle.is_some()
+            || self.easing.is_some()
+            || self.from.is_some()
+            || self.to.is_some()
+            || self.frequency.is_some()
+            || self.amplitude.is_some()
+            || self.softness.is_some())
+        {
+            return Err("custom WGSL effects do not accept transition parameters".to_string());
+        }
+
         if let Some(origin) = &self.origin
             && !ORIGIN_PRESETS.contains(&origin.as_str())
         {
@@ -449,6 +467,12 @@ pub enum Commands {
         subcommand: IpcCommands,
     },
 
+    /// list, validate, or reload custom WGSL transitions
+    Effects {
+        #[command(subcommand)]
+        subcommand: EffectsCommands,
+    },
+
     /// stop running daemon
     Quit,
 }
@@ -501,6 +525,19 @@ pub enum MonitorCommands {
     List,
     /// display current focused output
     Current,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum EffectsCommands {
+    /// list built-in and discovered custom transitions
+    List,
+    /// validate a custom WGSL transition file
+    Validate {
+        #[arg(value_name = "file")]
+        path: PathBuf,
+    },
+    /// reload custom transition files in the running daemon
+    Reload,
 }
 
 #[derive(Subcommand, Debug)]

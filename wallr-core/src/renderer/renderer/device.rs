@@ -15,6 +15,10 @@ pub struct Renderer {
     /// hot path more than once per format.
     pipeline:
         std::sync::Mutex<std::collections::HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>>,
+    custom_effects: std::sync::RwLock<
+        std::collections::HashMap<String, std::sync::Arc<CustomEffect>>,
+    >,
+    surface_formats: std::sync::Mutex<std::collections::HashSet<wgpu::TextureFormat>>,
     nv12_bind_group_layout: wgpu::BindGroupLayout,
     nv12_pipeline: wgpu::RenderPipeline,
     /// shared samplers. previously a new sampler was created per texture
@@ -23,6 +27,25 @@ pub struct Renderer {
     static_sampler: wgpu::Sampler,
     video_plane_sampler: wgpu::Sampler,
     video_output_sampler: wgpu::Sampler,
+}
+
+/// A validated custom transition and its format-specific pipelines.
+pub struct CustomEffect {
+    name: String,
+    source: String,
+    pipelines: std::sync::Mutex<
+        std::collections::HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    >,
+}
+
+impl CustomEffect {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn pipeline(&self, format: wgpu::TextureFormat) -> Option<wgpu::RenderPipeline> {
+        self.pipelines.lock().ok()?.get(&format).cloned()
+    }
 }
 
 /// gpu-side resources for one playing video: the NV12 planes, the RGB output
@@ -104,6 +127,18 @@ impl YuvConversion {
 pub struct PerOutputUniforms {
     pub buffer: wgpu::Buffer,
     pub bind_group: wgpu::BindGroup,
+    custom_buffer: wgpu::Buffer,
+    custom_bind_group: wgpu::BindGroup,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+struct CustomUniforms {
+    progress: f32,
+    padding: f32,
+    resolution: [f32; 2],
+    image_resolution: [f32; 2],
+    old_image_resolution: [f32; 2],
 }
 
 /// the full uniform block `effects.wgsl` sees. `#[repr(C)]` + Pod means field
@@ -468,6 +503,8 @@ impl Renderer {
             bind_group_layout_tex,
             bind_group_layout_uni,
             pipeline: std::sync::Mutex::new(std::collections::HashMap::new()),
+            custom_effects: std::sync::RwLock::new(std::collections::HashMap::new()),
+            surface_formats: std::sync::Mutex::new(std::collections::HashSet::new()),
             nv12_bind_group_layout,
             nv12_pipeline,
             static_sampler,
@@ -515,7 +552,34 @@ impl Renderer {
             }],
             label: Some("per_output_uniform_bind_group"),
         });
-        PerOutputUniforms { buffer, bind_group }
+        let custom_uniforms = CustomUniforms {
+            progress: 0.0,
+            padding: 0.0,
+            resolution: [1.0, 1.0],
+            image_resolution: [1.0, 1.0],
+            old_image_resolution: [1.0, 1.0],
+        };
+        let custom_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Per-Output Custom Effect Uniform Buffer"),
+                contents: bytemuck::bytes_of(&custom_uniforms),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
+        let custom_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            layout: &self.bind_group_layout_uni,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: custom_buffer.as_entire_binding(),
+            }],
+            label: Some("per_output_custom_effect_bind_group"),
+        });
+        PerOutputUniforms {
+            buffer,
+            bind_group,
+            custom_buffer,
+            custom_bind_group,
+        }
     }
 
     fn get_pipeline(&self, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
@@ -577,6 +641,197 @@ impl Renderer {
             }
         }
         pipeline
+    }
+
+    pub fn register_surface_format(&self, format: wgpu::TextureFormat) {
+        if let Ok(mut formats) = self.surface_formats.lock() {
+            formats.insert(format);
+        }
+    }
+
+    pub fn ensure_custom_effect(
+        &self,
+        name: &str,
+        format: wgpu::TextureFormat,
+    ) -> anyhow::Result<std::sync::Arc<CustomEffect>> {
+        anyhow::ensure!(
+            wallr_common::effect::is_custom_effect_name(name),
+            "invalid custom effect name '{name}'"
+        );
+        if let Some(effect) = self
+            .custom_effects
+            .read()
+            .map_err(|_| anyhow::anyhow!("custom effect registry lock poisoned"))?
+            .get(name)
+            .filter(|effect| effect.pipeline(format).is_some())
+            .cloned()
+        {
+            return Ok(effect);
+        }
+
+        let path = crate::effects::effects_dir()?.join(format!("{name}.wgsl"));
+        let source = crate::effects::read_source(&path)?;
+        crate::effects::validate_source(&source)
+            .map_err(|error| anyhow::anyhow!("custom effect '{name}': {error}"))?;
+        let pipeline = self.compile_custom_pipeline(name, &source, format)?;
+
+        let existing = self
+            .custom_effects
+            .read()
+            .map_err(|_| anyhow::anyhow!("custom effect registry lock poisoned"))?
+            .get(name)
+            .filter(|effect| effect.source == source)
+            .cloned();
+        if let Some(effect) = existing {
+            effect
+                .pipelines
+                .lock()
+                .map_err(|_| anyhow::anyhow!("custom effect pipeline lock poisoned"))?
+                .insert(format, pipeline);
+            return Ok(effect);
+        }
+
+        let mut pipelines = std::collections::HashMap::new();
+        pipelines.insert(format, pipeline);
+        let effect = std::sync::Arc::new(CustomEffect {
+            name: name.to_string(),
+            source,
+            pipelines: std::sync::Mutex::new(pipelines),
+        });
+        self.custom_effects
+            .write()
+            .map_err(|_| anyhow::anyhow!("custom effect registry lock poisoned"))?
+            .insert(name.to_string(), effect.clone());
+        Ok(effect)
+    }
+
+    pub fn reload_custom_effects(&self) -> anyhow::Result<Vec<String>> {
+        let directory = crate::effects::effects_dir()?;
+        self.reload_custom_effects_from(&directory)
+    }
+
+    pub fn reload_custom_effects_from(
+        &self,
+        directory: &std::path::Path,
+    ) -> anyhow::Result<Vec<String>> {
+        let discovery = crate::effects::discover(directory)?;
+        let formats = self
+            .surface_formats
+            .lock()
+            .map_err(|_| anyhow::anyhow!("surface format lock poisoned"))?
+            .iter()
+            .copied()
+            .collect::<Vec<_>>();
+        let mut diagnostics = discovery.diagnostics;
+        let mut present = std::collections::HashSet::new();
+
+        for file in discovery.files {
+            present.insert(file.name.clone());
+            let source = match crate::effects::read_source(&file.path) {
+                Ok(source) => source,
+                Err(error) => {
+                    diagnostics.push(format!("{}: {error}", file.path.display()));
+                    continue;
+                }
+            };
+            if let Err(error) = crate::effects::validate_source(&source) {
+                diagnostics.push(format!("{}: {error}", file.path.display()));
+                continue;
+            }
+
+            let mut pipelines = std::collections::HashMap::new();
+            let mut failure = None;
+            for format in &formats {
+                match self.compile_custom_pipeline(&file.name, &source, *format) {
+                    Ok(pipeline) => {
+                        pipelines.insert(*format, pipeline);
+                    }
+                    Err(error) => {
+                        failure = Some(error.to_string());
+                        break;
+                    }
+                }
+            }
+            if let Some(error) = failure {
+                diagnostics.push(format!("{}: {error}", file.path.display()));
+                continue;
+            }
+
+            let effect = std::sync::Arc::new(CustomEffect {
+                name: file.name.clone(),
+                source,
+                pipelines: std::sync::Mutex::new(pipelines),
+            });
+            self.custom_effects
+                .write()
+                .map_err(|_| anyhow::anyhow!("custom effect registry lock poisoned"))?
+                .insert(file.name, effect);
+        }
+
+        self.custom_effects
+            .write()
+            .map_err(|_| anyhow::anyhow!("custom effect registry lock poisoned"))?
+            .retain(|name, _| present.contains(name));
+        Ok(diagnostics)
+    }
+
+    fn compile_custom_pipeline(
+        &self,
+        name: &str,
+        source: &str,
+        format: wgpu::TextureFormat,
+    ) -> anyhow::Result<wgpu::RenderPipeline> {
+        crate::effects::validate_source(source)?;
+        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(name),
+            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(source)),
+        });
+        let pipeline = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(name),
+            layout: Some(&self.pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &self.shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        // synchronous drain of the validation scope: naga already validated
+        // the source, this catches layout/binding mismatches. polling the
+        // queue is the documented way to surface them without needing a
+        // runtime (reload runs on a blocking thread, selection may run on an
+        // async worker - neither can block_on).
+        let mut future = Box::pin(scope.pop());
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let error = loop {
+            match std::future::Future::poll(future.as_mut(), &mut cx) {
+                std::task::Poll::Ready(error) => break error,
+                std::task::Poll::Pending => {
+                    let _ = self.device.poll(wgpu::PollType::Poll);
+                }
+            }
+        };
+        if let Some(error) = error {
+            anyhow::bail!("pipeline validation failed for '{name}': {error}");
+        }
+        Ok(pipeline)
     }
 
     /// an RGBA sRGB texture plus its bind group (with the linear sampler

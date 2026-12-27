@@ -73,6 +73,7 @@ hex.workspace = true
 # Video support
 ffmpeg-next.workspace = true
 crossbeam-channel.workspace = true
+naga = { version = "=31.0.1", features = ["wgsl-in"] }
 
 # Linux allocator tuning (mallopt); see `daemon::tune_allocator`.
 # Keep the exact libc version synchronized with Cargo.lock for reproducible builds.
@@ -83,4 +84,3 @@ libc = "=0.2.192"
 # Pinned to the Cargo.lock version like libc above: the index mirror cannot
 # resolve caret requirements for this crate either.
 [dev-dependencies]
-naga = { version = "=31.0.1", features = ["wgsl-in"] }

@@ -362,6 +362,58 @@ async fn async_main(cli: WallrCli) -> Result<()> {
             }
         }
 
+        Commands::Effects { subcommand } => match subcommand {
+            EffectsCommands::List => {
+                println!("{}", "built-in effects".bold());
+                for name in wallr_common::effect::effect_names() {
+                    println!("  {name}");
+                }
+                println!("{}", "custom effects".bold());
+                let directory = wallr_core::effects::effects_dir()?;
+                let discovery = wallr_core::effects::discover(&directory)?;
+                if discovery.files.is_empty() {
+                    println!("  none found in {}", directory.display());
+                } else {
+                    for file in discovery.files {
+                        println!("  {}", file.name);
+                    }
+                }
+                for diagnostic in discovery.diagnostics {
+                    eprintln!("{} {diagnostic}", "warning:".yellow().bold());
+                }
+            }
+            EffectsCommands::Validate { path } => {
+                let path = if path.is_absolute() {
+                    path
+                } else {
+                    std::env::current_dir()?.join(path)
+                };
+                if path.extension().is_none_or(|extension| extension != "wgsl") {
+                    anyhow::bail!("custom effects must use the .wgsl extension");
+                }
+                let name = path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .ok_or_else(|| anyhow::anyhow!("effect filename must be valid UTF-8"))?;
+                if !wallr_common::effect::is_custom_effect_name(name) {
+                    anyhow::bail!("invalid custom effect filename: {name}");
+                }
+                let source = wallr_core::effects::read_source(&path)?;
+                wallr_core::effects::validate_source(&source)?;
+                println!("{} {}", "✓".green().bold(), format!("{name} is valid WGSL").green());
+            }
+            EffectsCommands::Reload => {
+                let socket_path = config::expand_path(&config.daemon.socket)?;
+                let response = ensure_response(
+                    send_ipc_command(socket_path, IpcCommand::EffectsReload).await?,
+                )?;
+                println!("{} custom effects reloaded", "✓".green().bold());
+                if let Some(message) = response.message {
+                    print_cli_message(&message);
+                }
+            }
+        },
+
         Commands::Quit => {
             let socket_path = config::expand_path(&config.daemon.socket)?;
             if tokio::net::UnixStream::connect(&socket_path).await.is_ok() {

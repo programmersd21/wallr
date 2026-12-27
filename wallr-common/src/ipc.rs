@@ -29,6 +29,7 @@ pub enum IpcCommand {
         monitor: Option<String>,
     },
     Reload,
+    EffectsReload,
     Seek {
         timestamp_ms: u64,
         #[serde(default)]
@@ -191,6 +192,7 @@ pub fn validate_command(cmd: &IpcCommand) -> Result<(), String> {
     match cmd {
         IpcCommand::Pause { monitor } | IpcCommand::Resume { monitor } => check_monitor(monitor),
         IpcCommand::Reload
+        | IpcCommand::EffectsReload
         | IpcCommand::Stop
         | IpcCommand::Status
         | IpcCommand::MonitorList
@@ -318,6 +320,7 @@ fn effect_param_values(effect: &crate::effect::Effect) -> Vec<f32> {
         | Effect::Tracing(p)
         | Effect::CharacterTrace(p)
         | Effect::Colony(p) => values.push(p.intensity),
+        Effect::Custom(_) => {}
     }
     values
 }

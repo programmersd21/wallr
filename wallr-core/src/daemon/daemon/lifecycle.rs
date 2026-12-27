@@ -271,6 +271,7 @@ impl Daemon {
 
         let ipc_socket_path = socket_path.clone();
         let reload_config_path = self.config_path.clone();
+        let renderer_shared = renderer.clone();
         let effects_config_clone = effects_config.clone();
         let theme_jobs_clone = theme_jobs;
         // one arm per command. handlers may await, but must never block the
@@ -286,8 +287,64 @@ impl Daemon {
             let stop_socket = ipc_socket_path.clone();
             let stop_identity = socket_identity;
             let reload_config_path = reload_config_path.clone();
+            let renderer_shared = renderer_shared.clone();
             async move {
                 match cmd {
+                    IpcCommand::EffectsReload => {
+                        let active_renderer = renderer_shared
+                            .lock()
+                            .ok()
+                            .and_then(|renderer| renderer.clone());
+                        if let Some(renderer) = active_renderer {
+                            match tokio::task::spawn_blocking(move || {
+                                renderer.reload_custom_effects()
+                            })
+                            .await
+                            {
+                                Ok(Ok(diagnostics)) if diagnostics.is_empty() => IpcResponse {
+                                    success: true,
+                                    message: Some("custom effects reloaded".into()),
+                                },
+                                Ok(Ok(diagnostics)) => IpcResponse {
+                                    success: false,
+                                    message: Some(format!(
+                                        "some custom effects were not reloaded:\n{}",
+                                        diagnostics.join("\n")
+                                    )),
+                                },
+                                Ok(Err(error)) => IpcResponse {
+                                    success: false,
+                                    message: Some(format!("could not reload custom effects: {error}")),
+                                },
+                                Err(error) => IpcResponse {
+                                    success: false,
+                                    message: Some(format!("custom effect reload failed: {error}")),
+                                },
+                            }
+                        } else {
+                            match crate::effects::effects_dir().and_then(|directory| {
+                                crate::effects::validate_directory(&directory)
+                            }) {
+                                Ok((count, diagnostics)) if diagnostics.is_empty() => IpcResponse {
+                                    success: true,
+                                    message: Some(format!(
+                                        "validated {count} custom effect(s); GPU pipelines compile when selected"
+                                    )),
+                                },
+                                Ok((_, diagnostics)) => IpcResponse {
+                                    success: false,
+                                    message: Some(format!(
+                                        "custom effect validation failed:\n{}",
+                                        diagnostics.join("\n")
+                                    )),
+                                },
+                                Err(error) => IpcResponse {
+                                    success: false,
+                                    message: Some(format!("could not read custom effects: {error}")),
+                                },
+                            }
+                        }
+                    }
                     IpcCommand::Pause { monitor } => {
                         let targets =
                             snapshot_targets(&render_states_map, monitor.as_deref()).await;

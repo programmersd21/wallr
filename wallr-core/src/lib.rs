@@ -17,6 +17,7 @@ pub mod animated;
 pub mod animation;
 pub mod config;
 pub mod daemon;
+pub mod effects;
 pub mod history;
 pub mod ipc;
 pub mod mask;

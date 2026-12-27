@@ -10,6 +10,7 @@ wallr doctor
 - [cli](cli-reference.md)
 - [configuration](config-reference.md)
 - [effects](effects-reference.md)
+- [custom WGSL effects](custom-effects.md)
 - [examples](cookbook.md)
 - [compositor support](compositor-support.md)
 - [theme providers](matugen-integration.md)

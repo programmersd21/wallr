@@ -396,4 +396,39 @@ mod tests {
             (3_840, 1_000)
         );
     }
+    #[test]
+    fn custom_effect_compile_and_failed_reload_preserves_pipeline() {
+        let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(_) => return,
+        };
+        let renderer = match runtime.block_on(Renderer::new(&GpuSelection::Auto)) {
+            Ok(renderer) => renderer,
+            Err(_) => {
+                eprintln!("SKIP: no GPU adapter for custom effect test");
+                return;
+            }
+        };
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        renderer.register_surface_format(format);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let valid = include_str!("../../../../samples/effects/smooth-wipe.wgsl");
+        std::fs::write(dir.path().join("smooth-wipe.wgsl"), valid).unwrap();
+        let diagnostics = renderer.reload_custom_effects_from(dir.path()).unwrap();
+        assert!(diagnostics.is_empty(), "diagnostics: {diagnostics:?}");
+        let first = renderer.ensure_custom_effect("smooth-wipe", format).unwrap();
+        assert!(first.pipeline(format).is_some());
+
+        // a broken edit must not replace the working pipeline
+        std::fs::write(dir.path().join("smooth-wipe.wgsl"), "this is not wgsl").unwrap();
+        let diagnostics = renderer.reload_custom_effects_from(dir.path()).unwrap();
+        assert!(!diagnostics.is_empty(), "broken reload must report diagnostics");
+        let preserved = renderer.ensure_custom_effect("smooth-wipe", format).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &preserved));
+        assert!(preserved.pipeline(format).is_some());
+    }
+
 }

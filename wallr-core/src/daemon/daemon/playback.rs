@@ -299,6 +299,7 @@ impl RenderState {
                 desired_maximum_frame_latency: 1,
             },
         );
+        renderer.register_surface_format(format);
         // SAFETY: the wayland display and layer surface are retained by the
         // daemon for the lifetime of this render state. `RenderState` owns a
         // cloned `wl_surface` proxy and output teardown waits for the render
@@ -382,12 +383,28 @@ impl RenderState {
             return Ok(());
         }
         self.ensure_gpu()?;
+        let custom_effect = match effect {
+            crate::animation::Effect::Custom(name) => {
+                let gpu = self
+                    .gpu
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("GPU state was not initialized"))?;
+                Some(
+                    gpu.renderer
+                        .ensure_custom_effect(name, gpu.format)
+                        .map_err(|error| {
+                            anyhow::anyhow!("could not load effect '{name}': {error}")
+                        })?,
+                )
+            }
+            _ => None,
+        };
         let commit = self.commit_wallpaper(path, scaling_mode)?;
         self.gpu_surface_used = true;
         self.scaling_mode = scaling_mode;
         self.current_effect = Some(effect.clone());
         self.current_image_effects = Some(self.image_effects_snapshot());
-        self.spawn_transition(commit, effect, duration_ms);
+        self.spawn_transition(commit, effect, custom_effect, duration_ms);
         // update last_wallpaper after successful commit
         self.last_wallpaper = Some(path.to_path_buf());
         self.last_wallpaper_source = wallpaper_source_id(path);
@@ -802,6 +819,7 @@ impl RenderState {
         &self,
         commit: CommitData,
         effect: &crate::animation::Effect,
+        custom_effect: Option<std::sync::Arc<crate::renderer::CustomEffect>>,
         duration_ms: u32,
     ) {
         let gpu = self
@@ -828,6 +846,7 @@ impl RenderState {
                 gif_paused,
                 commit,
                 effect,
+                custom_effect,
                 duration_ms,
                 &per_output_uniforms,
             );
@@ -1172,6 +1191,7 @@ fn render_transition(
     gif_paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
     mut commit: CommitData,
     effect: crate::animation::Effect,
+    custom_effect: Option<std::sync::Arc<crate::renderer::CustomEffect>>,
     duration_ms: u32,
     per_output_uniforms: &crate::renderer::PerOutputUniforms,
 ) {
@@ -1207,6 +1227,7 @@ fn render_transition(
                 bg_bind: &commit.bg_bind,
                 new_bind: &commit.new_bind,
                 effect: &uniforms,
+                custom_effect: custom_effect.as_deref(),
                 width: commit.width,
                 height: commit.height,
                 img_width: commit.img_width,
@@ -1567,6 +1588,7 @@ fn play_live(
                 bg_bind: &binds[cur],
                 new_bind: &binds[cur],
                 effect: &uniforms,
+                custom_effect: None,
                 width: commit.width,
                 height: commit.height,
                 img_width: animated.width,
@@ -1852,6 +1874,7 @@ fn play_video(
                 bg_bind: texture.bind_group(),
                 new_bind: texture.bind_group(),
                 effect: &uniforms,
+                custom_effect: None,
                 width: commit.width,
                 height: commit.height,
                 img_width: width,

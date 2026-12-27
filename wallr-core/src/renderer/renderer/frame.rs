@@ -18,6 +18,7 @@ impl Renderer {
             bg_bind,
             new_bind,
             effect,
+            custom_effect,
             width,
             height,
             img_width,
@@ -27,14 +28,35 @@ impl Renderer {
             scaling_mode,
             image_effects,
         } = request;
-        let mut uniforms = Uniforms::from_effect(effect).with_image_effects(image_effects);
-        uniforms.resolution = [width as f32, height as f32];
-        uniforms.image_resolution = [img_width as f32, img_height as f32];
-        uniforms.old_image_resolution = [old_img_width as f32, old_img_height as f32];
-        uniforms.scaling_mode = scaling_mode;
-        self.update_uniforms(&per_output.buffer, uniforms);
-
-        let pipeline = self.get_pipeline(format);
+        let (pipeline, uniform_bind_group) = if let Some(custom) = custom_effect {
+            let pipeline = custom.pipeline(format).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "custom effect '{}' has no pipeline for surface format {format:?}",
+                    custom.name()
+                )
+            })?;
+            let uniforms = CustomUniforms {
+                progress: effect.progress,
+                padding: 0.0,
+                resolution: [width as f32, height as f32],
+                image_resolution: [img_width as f32, img_height as f32],
+                old_image_resolution: [old_img_width as f32, old_img_height as f32],
+            };
+            self.queue.write_buffer(
+                &per_output.custom_buffer,
+                0,
+                bytemuck::bytes_of(&uniforms),
+            );
+            (pipeline, &per_output.custom_bind_group)
+        } else {
+            let mut uniforms = Uniforms::from_effect(effect).with_image_effects(image_effects);
+            uniforms.resolution = [width as f32, height as f32];
+            uniforms.image_resolution = [img_width as f32, img_height as f32];
+            uniforms.old_image_resolution = [old_img_width as f32, old_img_height as f32];
+            uniforms.scaling_mode = scaling_mode;
+            self.update_uniforms(&per_output.buffer, uniforms);
+            (self.get_pipeline(format), &per_output.bind_group)
+        };
         // `get_current_texture` blocks until the compositor presents (Fifo),
         // which paces rendering to the refresh rate. a stalled compositor
         // parks this call, which is safe because transition loops always run
@@ -86,7 +108,7 @@ impl Renderer {
             render_pass.set_pipeline(&pipeline);
             render_pass.set_bind_group(0, bg_bind, &[]);
             render_pass.set_bind_group(1, new_bind, &[]);
-            render_pass.set_bind_group(2, &per_output.bind_group, &[]);
+            render_pass.set_bind_group(2, uniform_bind_group, &[]);
             // the vertex shader generates a fullscreen triangle from vertex_index 0..3
             render_pass.draw(0..3, 0..1);
         }
@@ -118,6 +140,8 @@ pub struct FrameRequest<'a> {
     pub new_bind: &'a wgpu::BindGroup,
     /// Effect uniforms for this frame (progress, params, origin, easing...).
     pub effect: &'a crate::animation::EffectUniforms,
+    /// Compiled custom pipeline pinned for the lifetime of this transition.
+    pub custom_effect: Option<&'a CustomEffect>,
     pub width: u32,
     pub height: u32,
     pub img_width: u32,
