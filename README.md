@@ -8,8 +8,21 @@ images, gifs, and videos for wayland compositors.
 
 [demo](#demo) · [documentation](docs/README.md) · [contributing](CONTRIBUTING.md)
 
-[![release](https://img.shields.io/github/v/release/programmersd21/wallr)](https://github.com/programmersd21/wallr/releases)
-[![license](https://img.shields.io/github/license/programmersd21/wallr)](LICENSE)
+[![release](https://img.shields.io/github/v/release/programmersd21/wallr?style=for-the-badge&logo=github&logoColor=white&color=%23cba6f7&labelColor=%2311111b)](https://github.com/programmersd21/wallr/releases)
+[![downloads](https://img.shields.io/github/downloads/programmersd21/wallr/total?style=for-the-badge&logo=github&logoColor=white&color=%2389b4fa&labelColor=%2311111b)](https://github.com/programmersd21/wallr/releases)
+[![latest downloads](https://img.shields.io/github/downloads/programmersd21/wallr/latest/total?style=for-the-badge&logo=github&logoColor=white&color=%2374c7ec&labelColor=%2311111b)](https://github.com/programmersd21/wallr/releases)
+[![license](https://img.shields.io/github/license/programmersd21/wallr?style=for-the-badge&logo=github&logoColor=white&color=%2394e2d5&labelColor=%2311111b)](LICENSE)
+
+[![stars](https://img.shields.io/github/stars/programmersd21/wallr?style=for-the-badge&logo=github&logoColor=white&color=%23f9e2af&labelColor=%2311111b)](https://github.com/programmersd21/wallr/stargazers)
+[![forks](https://img.shields.io/github/forks/programmersd21/wallr?style=for-the-badge&logo=github&logoColor=white&color=%23f5c2e7&labelColor=%2311111b)](https://github.com/programmersd21/wallr/forks)
+[![last commit](https://img.shields.io/github/last-commit/programmersd21/wallr?style=for-the-badge&logo=github&logoColor=white&color=%23fab387&labelColor=%2311111b)](https://github.com/programmersd21/wallr/commits)
+[![activity](https://img.shields.io/github/commit-activity/y/programmersd21/wallr?style=for-the-badge&logo=github&logoColor=white&color=%23a6e3a1&labelColor=%2311111b)](https://github.com/programmersd21/wallr/graphs/commit-activity)
+
+[![rust](https://img.shields.io/badge/rust-1.90%2B-dea584?style=for-the-badge&logo=rust&logoColor=white&labelColor=%2311111b)](https://www.rust-lang.org)
+[![wayland](https://img.shields.io/badge/wayland-wlr--layer--shell-b4befe?style=for-the-badge&logo=wayland&logoColor=white&labelColor=%2311111b)](https://wayland.freedesktop.org)
+[![wgpu](https://img.shields.io/badge/wgpu-31-89dceb?style=for-the-badge&labelColor=%2311111b)](https://wgpu.rs)
+[![ffmpeg](https://img.shields.io/badge/ffmpeg-dynamic%20%2F%20static-007808?style=for-the-badge&logo=ffmpeg&logoColor=white&labelColor=%2311111b)](https://ffmpeg.org)
+[![linux](https://img.shields.io/badge/linux-x86__64-f38ba8?style=for-the-badge&logo=linux&logoColor=white&labelColor=%2311111b)](https://www.kernel.org)
 
 </div>
 
