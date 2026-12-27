@@ -271,6 +271,15 @@ pub(crate) fn apply_for_state(
         return;
     }
     for (output, ws_id, file) in plan_applies(state, assignments, applied, overrides) {
+        // a manual set may have landed after planning (user changed the
+        // wallpaper while this apply was being prepared): adopt it instead
+        // of stomping it with the planned file.
+        if let Some(manual) = overrides.get(&output, ws_id)
+            && manual != file
+        {
+            applied.insert(output, (ws_id, manual));
+            continue;
+        }
         let expanded = match crate::config::expand_path(&file) {
             Ok(path) => path,
             Err(_) => continue,
