@@ -33,13 +33,22 @@ dual-output behaviour, which need a matching live session.
 
 ### nix and packaging
 
-- [ ] run `nix flake check` and `nix build` on a linux nix environment
-      (not run in the 0.13.0 development session).
+- [x] `nix flake check` passed (all checks, x86_64-linux); derivation is
+      `wallr-0.13.0`.
+- [x] `nix build --no-link --print-out-paths` passed; `wallr --help` reports
+      0.13.0 and `wallr-daemon` runs.
 - [ ] verify the release archive build through the release workflow before
       tagging.
 
 ### live-session validation
 
+- [x] hyprland (this host): a 0.13.0 test daemon with scratch config
+      applied the workspace-1 assignment on startup via live monitor query
+      (history shows the sample image), and quit cleanly afterwards with the
+      original daemon untouched. switching workspaces via hyprctl could not
+      be driven to completion because this hyprland build's lua dispatcher
+      syntax rejects the documented forms, so the switch-triggered apply is
+      covered by unit tests + the live query/startup path only.
 - [ ] niri: live workspace switching with per-workspace wallpapers
       (development host runs hyprland; niri parsing is unit-tested only).
 - [ ] dual-output: two outputs with the same and with different video
