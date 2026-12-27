@@ -281,7 +281,7 @@ fn run(handle: tokio::runtime::Handle, config_path: Option<PathBuf>, wallr_socke
             state.workspaces = state_from_monitors(&monitors);
             state.focused_output = focused_output_from_monitors(&monitors);
             let assignments = assignments_cache.refresh();
-            crate::niri::apply_for_state(
+            crate::niri::apply_initial(
                 &handle,
                 assignments,
                 &wallr_socket,

@@ -243,6 +243,30 @@ pub(crate) fn apply_for_state(
     }
 }
 
+/// initial-apply variant with bounded retries: at daemon startup the
+/// worker can query the compositor before outputs register in the daemon,
+/// and a single failed attempt would otherwise never be retried until the
+/// next workspace event (which may not come for hours).
+pub(crate) fn apply_initial(
+    handle: &tokio::runtime::Handle,
+    assignments: &[wallr_common::config::WorkspaceWallpaper],
+    wallr_socket: &std::path::Path,
+    state: &HashMap<u64, WorkspaceInfo>,
+    applied: &mut HashMap<String, (u64, String)>,
+) {
+    for attempt in 0..20 {
+        apply_for_state(handle, assignments, wallr_socket, state, applied);
+        let pending = plan_applies(state, assignments, applied);
+        if pending.is_empty() {
+            return;
+        }
+        if attempt == 0 {
+            tracing::debug!("workspace apply pending at startup, retrying: {pending:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
 fn run(handle: tokio::runtime::Handle, config_path: Option<PathBuf>, wallr_socket: PathBuf) {
     let socket = match std::env::var_os("NIRI_SOCKET") {
         Some(socket) if !socket.is_empty() => PathBuf::from(socket),
