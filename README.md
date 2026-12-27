@@ -1,12 +1,12 @@
-<div align="center">
+ <div align="center">
 
 <img src="https://raw.githubusercontent.com/programmersd21/wallr/main/assets/logo.png" alt="wallr" width="340">
 
 **animated wallpapers for wayland**
 
-image, gif, and video wallpapers for layer-shell compositors.
+images, gifs, and videos for wayland compositors.
 
-[view demo](#demo) · [documentation](docs/README.md) · [contribute](CONTRIBUTING.md)
+[demo](#demo) · [documentation](docs/README.md) · [contributing](CONTRIBUTING.md)
 
 </div>
 
@@ -16,38 +16,40 @@ image, gif, and video wallpapers for layer-shell compositors.
   <img src="https://raw.githubusercontent.com/programmersd21/wallr/main/assets/demo.gif" alt="wallr applying a wallpaper with a transition" width="800">
 </p>
 
-## overview
+## about
 
-wallr is a rust wallpaper daemon and command-line client for linux wayland sessions. it places a background surface on each output through `wlr-layer-shell`, then uses shared-memory buffers for eligible static images and wgpu for transitions and live media.
+wallr is a wallpaper daemon and cli for linux wayland sessions, written in rust.
 
-wallr supports image and gif playback, ffmpeg video, per-output scaling, transitions, wallpaper history, and optional color-theme hooks. its wgpu device and rendering pipelines are shared across outputs. video decoders and video textures are currently per output.
+it supports static images, animated gifs, and video wallpapers through `wlr-layer-shell`. static images use shared-memory buffers when possible, while wgpu handles transitions, effects, and live media rendering.
+
+wallr is designed around shared rendering resources, independent output state, and a lightweight daemon-client architecture.
 
 ## features
 
-- static images through a low-overhead `wl_shm` path when the surface allows it
-- animated gif and ffmpeg video wallpapers
-- timestamp-paced video, pause, resume, seek, and an optional `--fps` cap
+- static images with a low-overhead `wl_shm` rendering path
+- animated gif and ffmpeg-powered video wallpapers
+- timestamp-based video playback with pause, resume, and seeking
+- configurable frame-rate limits
 - fill, fit, stretch, center, and tile scaling modes
-- gpu transitions and image effects
-- optional matugen, wallust, and pywal theme integration
+- gpu-accelerated transitions and image effects
 - multiple outputs, hotplug handling, and per-output wallpaper state
-- a daemon and a small ipc-based command-line client
+- optional matugen, wallust, and pywal integration
+- wallpaper history and restoration
+- daemon and ipc-based cli
 
 ## installation
 
 ### arch linux
 
-install [`wallr-bin` from the aur](https://aur.archlinux.org/packages/wallr-bin) with an aur helper, for example:
+install [`wallr-bin` from the aur](https://aur.archlinux.org/packages/wallr-bin):
 
 ```sh
 paru -S wallr-bin
 ```
 
-the aur package and prebuilt release archive currently target x86_64 linux.
+### github releases
 
-### github release
-
-the release archive contains the `wallr` client, `wallr-daemon`, and documentation. current prebuilt archives are for x86_64 linux.
+download the latest prebuilt archive:
 
 ```sh
 curl -fL https://github.com/programmersd21/wallr/releases/latest/download/wallr-linux-amd64.tar.gz -o wallr-linux-amd64.tar.gz
@@ -55,11 +57,13 @@ tar -xzf wallr-linux-amd64.tar.gz
 sudo install -m 755 wallr wallr-daemon /usr/local/bin/
 ```
 
-release binaries statically link ffmpeg. wayland libraries and a working gpu driver are still required at runtime.
+the release archive includes the `wallr` client, `wallr-daemon`, and documentation. prebuilt binaries currently target x86_64 linux.
+
+ffmpeg is statically linked in release binaries. wayland libraries and a working gpu driver are still required at runtime.
 
 ### nix
 
-run the flake package on linux:
+run wallr directly through its flake:
 
 ```sh
 nix run github:programmersd21/wallr
@@ -67,13 +71,13 @@ nix run github:programmersd21/wallr
 
 ### cargo
 
-install a published crates.io release:
+install the published crates.io release:
 
 ```sh
 cargo install wallr
 ```
 
-cargo builds link against system ffmpeg. install rust 1.90 or newer, ffmpeg development libraries for libavcodec, libavformat, libavutil, and libswscale, wayland development files, pkg-config, and libclang first. package names vary by distribution.
+cargo builds link against system ffmpeg. you'll need rust 1.90 or newer, ffmpeg development libraries (`libavcodec`, `libavformat`, `libavutil`, and `libswscale`), wayland development files, `pkg-config`, and `libclang`.
 
 ## quick start
 
@@ -85,23 +89,31 @@ wallr monitor list
 wallr ipc info
 ```
 
-the first wallpaper command starts the daemon when `daemon.auto_start` is enabled. to run it in a terminal, use `wallr daemon` or `wallr-daemon`.
+the first wallpaper command starts the daemon when `daemon.auto_start` is enabled.
 
-## compositor compatibility
+to start it manually:
 
-wallr requires a wayland compositor that implements `wlr-layer-shell`. support depends on the compositor exposing that protocol:
+```sh
+wallr daemon
+```
 
-| compositor | status |
+## compositor support
+
+wallr requires a wayland compositor implementing `wlr-layer-shell`.
+
+| compositor | support |
 |:--|:--|
-| hyprland | supported |
+| hyprland | supported, including per-workspace wallpapers |
 | sway | supported |
-| niri | supported, including per-workspace wallpapers; add the layer rule below so the wallpaper sits behind the desktop |
+| niri | supported, including per-workspace wallpapers |
 | mangowm | supported |
-| kde plasma wayland | conditional on layer-shell support in the compositor version |
-| gnome/mutter | unsupported; the required protocol is not provided |
+| kde plasma wayland | depends on compositor layer-shell support |
+| gnome/mutter | unsupported |
 | x11 | unsupported |
 
-for niri, add this to `~/.config/niri/config.kdl`:
+### niri configuration
+
+add the following layer rule to `~/.config/niri/config.kdl` to place wallpapers behind desktop windows:
 
 ```kdl
 layer-rule {
@@ -110,49 +122,68 @@ layer-rule {
 }
 ```
 
-see [compositor support](docs/compositor-support.md) for notes and reporting guidance.
+see [compositor support](docs/compositor-support.md) for additional details.
 
 ## video and gpu rendering
 
-video decoding and gpu rendering are separate parts of the pipeline. ffmpeg decodes frames. wgpu renders them and uses vulkan or gles on linux. a gpu-backed renderer does not mean the video decoder is hardware-accelerated.
+wallr uses ffmpeg for video decoding and wgpu for rendering. these are separate parts of the pipeline.
 
-with `video.hw_decode: auto`, wallr tries a compatible nvdec or va-api device when available and falls back to software decoding. you can select `nvdec`, `vaapi`, or `software` in the configuration. hardware decoding requires a compatible gpu, driver, and ffmpeg build. the active decoder is shown by:
+with `video.hw_decode: auto`, wallr attempts compatible nvdec or va-api hardware decoding when available, falling back to software decoding when necessary.
+
+available decoder options:
+
+- `auto`
+- `nvdec`
+- `vaapi`
+- `software`
+
+hardware decoding depends on the gpu, driver, and ffmpeg build.
+
+inspect the active decoder and output state with:
 
 ```sh
 wallr ipc info
 ```
 
-the video pipeline and per-output decoder behavior are described in [video and animated wallpapers](docs/video-wallpaper.md).
+see [video and animated wallpapers](docs/video-wallpaper.md) for implementation details.
 
-## cli
+## cli reference
 
-| command | purpose |
+| command | description |
 |:--|:--|
 | `wallr set <path>` | apply an image, gif, or video |
 | `wallr monitor list` | list connected outputs |
 | `wallr history` | list recent wallpapers |
-| `wallr history restore <index>` | restore a saved wallpaper |
+| `wallr history restore <index>` | restore a wallpaper |
 | `wallr config get <key>` | read a configuration value |
 | `wallr config set <key> <value>` | update a configuration value |
 | `wallr reload` | reload configuration |
-| `wallr doctor` | check the wayland session and dependencies |
-| `wallr ipc pause` / `resume` | control live playback |
+| `wallr doctor` | check session and dependencies |
+| `wallr ipc pause` / `resume` | control playback |
 | `wallr ipc seek <time>` | seek video playback |
-| `wallr ipc info` / `status` | inspect daemon and output state |
+| `wallr ipc info` / `status` | inspect daemon state |
 | `wallr quit` | stop the daemon |
 
-set-specific options include `--monitor`, `--mode`, `--fps`, `--theme`, `--no-theme`, `--effect`, and `--duration`. run `wallr --help` or see the [cli reference](docs/cli-reference.md) for all commands and options.
+additional `wallr set` options include `--monitor`, `--mode`, `--fps`, `--theme`, `--no-theme`, `--effect`, and `--duration`.
+
+run `wallr --help` for the complete command reference.
 
 ## configuration
 
-the default configuration file is `~/.config/wallr/config.yaml`. create or inspect it with:
+the default configuration file is:
+
+```text
+~/.config/wallr/config.yaml
+```
+
+inspect its location and current values with:
 
 ```sh
 wallr config path
 wallr config get wallpaper.mode
 ```
 
-a minimal configuration looks like this:
+example configuration:
 
 ```yaml
 wallpaper:
@@ -172,21 +203,31 @@ video:
   preload_frames: 2
 ```
 
-see [configuration](docs/config-reference.md) for all settings and defaults. video audio is not supported and remains muted.
+see the [configuration reference](docs/config-reference.md) for all available settings and defaults.
+
+video audio is not supported. video wallpapers remain muted.
 
 ## supported formats
 
-| kind | formats |
+| type | formats |
 |:--|:--|
-| still images | png, jpeg, webp |
+| images | png, jpeg, webp |
 | animation | gif |
-| video files | mp4, webm, mkv, mov, avi, m4v |
+| video | mp4, webm, mkv, mov, avi, m4v |
 
-video file extensions are recognized by wallr; actual codec support depends on the ffmpeg libraries and decoder available on the system. animated apng is not supported.
+actual video codec support depends on the ffmpeg libraries and available decoders. animated apng is not supported.
 
 ## building from source
 
-source builds require rust 1.90 or newer, ffmpeg development libraries, wayland development files, pkg-config, and libclang. then build both binaries with:
+requirements:
+
+- rust 1.90+
+- ffmpeg development libraries
+- wayland development files
+- `pkg-config`
+- `libclang`
+
+build both binaries:
 
 ```sh
 git clone https://github.com/programmersd21/wallr.git
@@ -194,30 +235,48 @@ cd wallr
 cargo build --workspace --release --locked
 ```
 
-the optional `static-ffmpeg` feature is for static ffmpeg builds. see [the setup script](scripts/install-static-ffmpeg.sh) and [release workflow](.github/workflows/release.yml) for the pinned linux release toolchain.
+the optional `static-ffmpeg` feature is intended for static ffmpeg builds.
+
+see [the setup script](scripts/install-static-ffmpeg.sh) and [release workflow](.github/workflows/release.yml) for the release build configuration.
 
 ## architecture
 
 ```text
-wallr client ── unix socket ── wallr-daemon ── wayland compositor
-                                  ├── wl_shm for eligible static images
-                                  └── shared wgpu renderer
-                                       ├── transitions and image effects
-                                       └── per-output live media playback
+wallr client
+    │
+    └── unix socket
+          │
+          ▼
+      wallr-daemon
+          │
+          ▼
+    wayland compositor
+          │
+          ├── wl_shm
+          │    └── eligible static images
+          │
+          └── shared wgpu renderer
+                ├── transitions and effects
+                └── per-output live media
 ```
 
-the daemon owns output state and surfaces. one wgpu device and the rendering pipelines are reused across outputs; surfaces and video textures remain output-specific. video decoding uses ffmpeg. identical video outputs currently use separate decoders. static images can avoid gpu initialization when the shared-memory path is available.
+the daemon owns output state and wayland surfaces.
 
-see [architecture](docs/architecture.md) for resource ownership and platform details.
+a shared wgpu device and rendering pipelines serve all outputs, while surfaces and video textures remain output-specific. video decoding currently uses separate ffmpeg decoders per output, including when multiple outputs display the same video.
+
+eligible static images can bypass gpu initialization through the shared-memory rendering path.
+
+see [architecture](docs/architecture.md) for more details.
 
 ## troubleshooting
 
-- **wallr reports a missing layer-shell protocol:** use a compositor listed above. gnome/mutter and x11 are not supported.
-- **the wallpaper is not behind niri windows:** add the niri layer rule shown above.
-- **video does not start or hardware decoding is unavailable:** run `wallr ipc info`; try `video.hw_decode: software` to check the software path.
-- **a theme tool is missing:** install the selected provider or set `theme.provider: none`.
+- **missing layer-shell protocol:** check whether your compositor supports `wlr-layer-shell`.
+- **wallpaper appears above niri windows:** add the niri layer rule shown above.
+- **video fails to start:** inspect `wallr ipc info` and check your ffmpeg build.
+- **hardware decoding unavailable:** try `video.hw_decode: software` to verify the software decoding path.
+- **theme integration fails:** install the selected provider or set `theme.provider: none`.
 
-for a useful bug report, include the compositor and driver versions, the output of `wallr doctor`, and relevant daemon logs. see [contributing](CONTRIBUTING.md).
+when reporting a bug, include your compositor and driver versions, the output of `wallr doctor`, and relevant daemon logs.
 
 ## documentation
 
@@ -230,13 +289,21 @@ for a useful bug report, include the compositor and driver versions, the output 
 - [matugen integration](docs/matugen-integration.md)
 - [architecture](docs/architecture.md)
 - [benchmarks and methodology](docs/benchmarks.md)
-- [0.13.0 release readiness](docs/release-readiness.md)
+- [release readiness](docs/release-readiness.md)
 - [changelog](CHANGELOG.md)
 
 ## contributing
 
-bug reports and pull requests are welcome. read [contributing](CONTRIBUTING.md) before opening a pull request.
+bug reports, feedback, and pull requests are welcome.
+
+read [contributing](CONTRIBUTING.md) before submitting changes.
+
+## ai transparency
+
+ai tools are used as part of the development process. code, documentation, and proposed changes are reviewed and tested before being included in releases.
+
+development decisions, project direction, testing, and release responsibility remain with the human maintainer(s).
 
 ## license
 
-wallr is licensed under the mit license. see [license](LICENSE).
+wallr is licensed under the [mit license](LICENSE).

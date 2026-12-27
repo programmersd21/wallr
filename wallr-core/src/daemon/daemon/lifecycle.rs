@@ -50,6 +50,15 @@ impl Daemon {
             crate::niri::spawn(niri_handle, self.config_path.clone(), socket_path.clone());
         }
 
+        if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|v| !v.is_empty()) {
+            let hyprland_handle = tokio::runtime::Handle::current();
+            crate::hyprland::spawn(
+                hyprland_handle,
+                self.config_path.clone(),
+                socket_path.clone(),
+            );
+        }
+
         let conn = Connection::connect_to_env()
             .map_err(|e| DaemonError::StartError(format!("failed to connect to wayland: {e:?}")))?;
         let backend = conn.backend();

@@ -15,10 +15,11 @@
 
 ### added
 
-- niri workspace wallpapers: assign a wallpaper per niri workspace
-  (`wallpaper.workspaces` by name or session id) and wallr switches
-  automatically on workspace activation via niri's event stream. inert on
-  other compositors. see `docs/niri-workspaces.md`.
+- per-workspace wallpapers on niri and hyprland: assign a wallpaper per
+  workspace and wallr switches automatically on activation (niri event
+  stream; hyprland socket2 events with authoritative monitor queries).
+  matched by name or id. inert on other compositors. see
+  `docs/workspace-wallpapers.md`.
 - monitor-aware video scaling: decoded frames are downscaled decoder-side
   to the target output size before queueing/upload, so a 4k source on a
   1080p monitor costs 1080p frame memory. aspect preserved, never upscaled.

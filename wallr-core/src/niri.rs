@@ -106,7 +106,7 @@ fn wallpaper_for(
 
 /// plan applies for the current state: one per output whose active workspace
 /// has an assignment different from what this output already shows.
-fn plan_applies(
+pub(crate) fn plan_applies(
     state: &HashMap<u64, WorkspaceInfo>,
     assignments: &[wallr_common::config::WorkspaceWallpaper],
     applied: &HashMap<String, (u64, String)>,
@@ -163,6 +163,54 @@ fn load_assignments(
     }
 }
 
+/// apply configured workspace wallpapers for the current state through the
+/// daemon's own IPC socket. shared by the niri and hyprland workers.
+pub(crate) fn apply_for_state(
+    handle: &tokio::runtime::Handle,
+    config_path: &Option<PathBuf>,
+    wallr_socket: &std::path::Path,
+    state: &HashMap<u64, WorkspaceInfo>,
+    applied: &mut HashMap<String, (u64, String)>,
+) {
+    let assignments = load_assignments(config_path);
+    if assignments.is_empty() {
+        return;
+    }
+    for (output, ws_id, file) in plan_applies(state, &assignments, applied) {
+        let expanded = match crate::config::expand_path(&file) {
+            Ok(path) => path,
+            Err(_) => continue,
+        };
+        let command = crate::ipc::IpcCommand::Preview {
+            path: expanded.to_string_lossy().to_string(),
+            effect: None,
+            duration_ms: None,
+            fps: None,
+            no_theme: false,
+            theme_override: None,
+            monitor: Some(output.clone()),
+            scaling_mode: None,
+        };
+        let socket_for_send = wallr_socket;
+        let sent = handle
+            .block_on(async move { crate::ipc::send_ipc_command(&socket_for_send, command).await });
+        match sent {
+            Ok(response) if response.success => {
+                applied.insert(output, (ws_id, file));
+            }
+            Ok(response) => {
+                tracing::warn!(
+                    "niri workspace wallpaper not applied on {output}: {:?}",
+                    response.message
+                );
+            }
+            Err(error) => {
+                tracing::debug!("niri workspace apply failed on {output}: {error}");
+            }
+        }
+    }
+}
+
 fn run(handle: tokio::runtime::Handle, config_path: Option<PathBuf>, wallr_socket: PathBuf) {
     let socket = match std::env::var_os("NIRI_SOCKET") {
         Some(socket) if !socket.is_empty() => PathBuf::from(socket),
@@ -207,44 +255,7 @@ fn run(handle: tokio::runtime::Handle, config_path: Option<PathBuf>, wallr_socke
                     }
                 }
             }
-            let assignments = load_assignments(&config_path);
-            if assignments.is_empty() {
-                continue;
-            }
-            for (output, ws_id, file) in plan_applies(&state, &assignments, &applied) {
-                let expanded = match crate::config::expand_path(&file) {
-                    Ok(path) => path,
-                    Err(_) => continue,
-                };
-                let command = crate::ipc::IpcCommand::Preview {
-                    path: expanded.to_string_lossy().to_string(),
-                    effect: None,
-                    duration_ms: None,
-                    fps: None,
-                    no_theme: false,
-                    theme_override: None,
-                    monitor: Some(output.clone()),
-                    scaling_mode: None,
-                };
-                let socket_for_send = wallr_socket.clone();
-                let sent = handle.block_on(async move {
-                    crate::ipc::send_ipc_command(&socket_for_send, command).await
-                });
-                match sent {
-                    Ok(response) if response.success => {
-                        applied.insert(output, (ws_id, file));
-                    }
-                    Ok(response) => {
-                        tracing::warn!(
-                            "niri workspace wallpaper not applied on {output}: {:?}",
-                            response.message
-                        );
-                    }
-                    Err(error) => {
-                        tracing::debug!("niri workspace apply failed on {output}: {error}");
-                    }
-                }
-            }
+            apply_for_state(&handle, &config_path, &wallr_socket, &state, &mut applied);
         }
         // stream ended (compositor restart or disconnect): state will be
         // rebuilt from the initial WorkspacesChanged on reconnect; forget

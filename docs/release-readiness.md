@@ -26,7 +26,7 @@ dual-output behaviour, which need a matching live session.
 - [x] video probe rerun (`benchmarks/video-20261227-072357.md`, generated
       1080p30 clip): software 171 fps / 0 dropped, vaapi hardware-active,
       nvdec unavailable on this host and reported as software fallback.
-- [x] changelog, custom-effects, niri-workspaces, video, architecture,
+- [x] changelog, custom-effects, workspace-wallpapers, video, architecture,
       benchmarks and configuration docs describe the 0.13.0 behaviour.
 
 ## still required before calling 0.13.0 release-ready
