@@ -45,9 +45,15 @@ impl Daemon {
         // niri workspace switching is opt-in by environment: only niri
         // sessions export NIRI_SOCKET, everywhere else this is a no-op and
         // per-output wallpapers behave exactly as before.
+        let workspace_overrides = std::sync::Arc::new(crate::niri::WorkspaceOverrides::new());
         if std::env::var_os("NIRI_SOCKET").is_some_and(|v| !v.is_empty()) {
             let niri_handle = tokio::runtime::Handle::current();
-            crate::niri::spawn(niri_handle, self.config_path.clone(), socket_path.clone());
+            crate::niri::spawn(
+                niri_handle,
+                self.config_path.clone(),
+                socket_path.clone(),
+                workspace_overrides.clone(),
+            );
         }
 
         if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|v| !v.is_empty()) {
@@ -56,6 +62,7 @@ impl Daemon {
                 hyprland_handle,
                 self.config_path.clone(),
                 socket_path.clone(),
+                workspace_overrides.clone(),
             );
         }
 
@@ -289,6 +296,7 @@ impl Daemon {
         let ipc_socket_path = socket_path.clone();
         let reload_config_path = self.config_path.clone();
         let renderer_shared = renderer.clone();
+        let workspace_overrides_shared = workspace_overrides.clone();
         let effects_config_clone = effects_config.clone();
         let theme_jobs_clone = theme_jobs;
         // one arm per command. handlers may await, but must never block the
@@ -305,6 +313,7 @@ impl Daemon {
             let stop_identity = socket_identity;
             let reload_config_path = reload_config_path.clone();
             let renderer_shared = renderer_shared.clone();
+            let workspace_overrides = workspace_overrides_shared.clone();
             async move {
                 match cmd {
                     IpcCommand::EffectsReload => {
@@ -615,6 +624,7 @@ impl Daemon {
                             match result {
                                 Err(e) => last_err = Some(format!("render failed: {e}")),
                                 Ok(()) => {
+                                    workspace_overrides.record_manual(name, &p.to_string_lossy());
                                     if let Err(err) = persist_wallpaper(name, &p) {
                                         tracing::warn!(
                                             "Wallpaper changed on {name}, but state persistence failed: {err}"
@@ -1115,6 +1125,10 @@ impl Daemon {
                                         state.video_playback.pause();
                                         state.gif_paused.store(true, Ordering::Release);
                                     }
+                                    workspace_overrides.record_manual(
+                                        name,
+                                        &entry.path.to_string_lossy(),
+                                    );
                                     if let Err(err) = persist_wallpaper(name, &entry.path) {
                                         last_err = Some(format!(
                                             "wallpaper restored on {name}, but state persistence failed: {err}"

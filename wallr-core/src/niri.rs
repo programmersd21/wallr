@@ -28,6 +28,57 @@ pub struct WorkspaceInfo {
     pub is_active: bool,
 }
 
+/// manual per-workspace wallpaper choices, shared between the daemon's IPC
+/// handler and the workspace workers. when a user sets a wallpaper manually
+/// (e.g. via ML4W or `wallr set`) while a workspace is active, that choice
+/// is recorded here and wins over the config assignment for that workspace
+/// for the rest of the session, instead of the assignment reverting it on
+/// the next switch.
+pub struct WorkspaceOverrides {
+    active: std::sync::Mutex<HashMap<String, (u64, Option<String>)>>,
+    manual: std::sync::Mutex<HashMap<(String, u64), String>>,
+}
+
+impl WorkspaceOverrides {
+    pub(crate) fn new() -> Self {
+        Self {
+            active: std::sync::Mutex::new(HashMap::new()),
+            manual: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// record which workspace is currently active on each output.
+    pub(crate) fn sync_active(&self, state: &HashMap<u64, WorkspaceInfo>) {
+        let Ok(mut active) = self.active.lock() else {
+            return;
+        };
+        for ws in state.values() {
+            if ws.is_active
+                && let Some(output) = &ws.output
+            {
+                active.insert(output.clone(), (ws.id, ws.name.clone()));
+            }
+        }
+    }
+
+    /// record a manual wallpaper choice for the workspace active right now.
+    pub(crate) fn record_manual(&self, output: &str, file: &str) {
+        let (Ok(active), Ok(mut manual)) = (self.active.lock(), self.manual.lock()) else {
+            return;
+        };
+        if let Some((ws_id, _)) = active.get(output) {
+            manual.insert((output.to_string(), *ws_id), file.to_string());
+        }
+    }
+
+    pub(crate) fn get(&self, output: &str, ws_id: u64) -> Option<String> {
+        self.manual
+            .lock()
+            .ok()
+            .and_then(|manual| manual.get(&(output.to_string(), ws_id)).cloned())
+    }
+}
+
 /// a parsed event-stream line, reduced to what the daemon acts on.
 #[derive(Debug, Clone, PartialEq)]
 enum NiriEvent {
@@ -110,6 +161,7 @@ pub(crate) fn plan_applies(
     state: &HashMap<u64, WorkspaceInfo>,
     assignments: &[wallr_common::config::WorkspaceWallpaper],
     applied: &HashMap<String, (u64, String)>,
+    overrides: &WorkspaceOverrides,
 ) -> Vec<(String, u64, String)> {
     let mut plan = Vec::new();
     let mut by_output: HashMap<&str, &WorkspaceInfo> = HashMap::new();
@@ -124,7 +176,10 @@ pub(crate) fn plan_applies(
     outputs.sort();
     for output in outputs {
         let ws = by_output[output];
-        let Some(file) = wallpaper_for(assignments, ws) else {
+        let Some(file) = overrides
+            .get(output, ws.id)
+            .or_else(|| wallpaper_for(assignments, ws))
+        else {
             continue;
         };
         if applied
@@ -139,10 +194,15 @@ pub(crate) fn plan_applies(
 
 /// spawn the niri worker thread. failures to spawn are logged, never fatal:
 /// per-output wallpapers keep working without workspace support.
-pub fn spawn(handle: tokio::runtime::Handle, config_path: Option<PathBuf>, wallr_socket: PathBuf) {
+pub fn spawn(
+    handle: tokio::runtime::Handle,
+    config_path: Option<PathBuf>,
+    wallr_socket: PathBuf,
+    overrides: std::sync::Arc<WorkspaceOverrides>,
+) {
     let spawned = std::thread::Builder::new()
         .name("wallr-niri".into())
-        .spawn(move || run(handle, config_path, wallr_socket));
+        .spawn(move || run(handle, config_path, wallr_socket, overrides));
     if let Err(error) = spawned {
         tracing::warn!("could not start niri workspace thread: {error}");
     }
@@ -204,11 +264,13 @@ pub(crate) fn apply_for_state(
     wallr_socket: &std::path::Path,
     state: &HashMap<u64, WorkspaceInfo>,
     applied: &mut HashMap<String, (u64, String)>,
+    overrides: &WorkspaceOverrides,
 ) {
+    overrides.sync_active(state);
     if assignments.is_empty() {
         return;
     }
-    for (output, ws_id, file) in plan_applies(state, assignments, applied) {
+    for (output, ws_id, file) in plan_applies(state, assignments, applied, overrides) {
         let expanded = match crate::config::expand_path(&file) {
             Ok(path) => path,
             Err(_) => continue,
@@ -253,10 +315,11 @@ pub(crate) fn apply_initial(
     wallr_socket: &std::path::Path,
     state: &HashMap<u64, WorkspaceInfo>,
     applied: &mut HashMap<String, (u64, String)>,
+    overrides: &WorkspaceOverrides,
 ) {
     for attempt in 0..20 {
-        apply_for_state(handle, assignments, wallr_socket, state, applied);
-        let pending = plan_applies(state, assignments, applied);
+        apply_for_state(handle, assignments, wallr_socket, state, applied, overrides);
+        let pending = plan_applies(state, assignments, applied, overrides);
         if pending.is_empty() {
             return;
         }
@@ -267,7 +330,12 @@ pub(crate) fn apply_initial(
     }
 }
 
-fn run(handle: tokio::runtime::Handle, config_path: Option<PathBuf>, wallr_socket: PathBuf) {
+fn run(
+    handle: tokio::runtime::Handle,
+    config_path: Option<PathBuf>,
+    wallr_socket: PathBuf,
+    overrides: std::sync::Arc<WorkspaceOverrides>,
+) {
     let socket = match std::env::var_os("NIRI_SOCKET") {
         Some(socket) if !socket.is_empty() => PathBuf::from(socket),
         _ => return,
@@ -313,7 +381,14 @@ fn run(handle: tokio::runtime::Handle, config_path: Option<PathBuf>, wallr_socke
                 }
             }
             let assignments = assignments_cache.refresh();
-            apply_for_state(&handle, assignments, &wallr_socket, &state, &mut applied);
+            apply_for_state(
+                &handle,
+                assignments,
+                &wallr_socket,
+                &state,
+                &mut applied,
+                &overrides,
+            );
         }
         // stream ended (compositor restart or disconnect): state will be
         // rebuilt from the initial WorkspacesChanged on reconnect; forget
@@ -402,13 +477,33 @@ mod tests {
     }
 
     #[test]
+    fn manual_override_wins_over_assignment() {
+        let overrides = WorkspaceOverrides::new();
+        let mut state = HashMap::new();
+        state.insert(1, ws(1, Some("1"), Some("eDP-1"), true));
+        overrides.sync_active(&state);
+        overrides.record_manual("eDP-1", "/manual.jpg");
+        // a manual set on a workspace never activated is ignored
+        overrides.record_manual("DP-9", "/ignored.jpg");
+        assert_eq!(overrides.get("eDP-1", 1).as_deref(), Some("/manual.jpg"));
+        assert_eq!(overrides.get("DP-9", 1), None);
+
+        let assignments = vec![assignment(None, Some("1"), "/config.jpg")];
+        let plan = plan_applies(&state, &assignments, &HashMap::new(), &overrides);
+        assert_eq!(
+            plan,
+            vec![("eDP-1".to_string(), 1, "/manual.jpg".to_string())]
+        );
+    }
+
+    #[test]
     fn plan_applies_only_for_changes() {
         let assignments = vec![assignment(None, Some("code"), "/code.jpg")];
         let mut state = HashMap::new();
         state.insert(1, ws(1, Some("code"), Some("eDP-1"), true));
         state.insert(2, ws(2, Some("chat"), Some("eDP-1"), false));
         let applied = HashMap::new();
-        let plan = plan_applies(&state, &assignments, &applied);
+        let plan = plan_applies(&state, &assignments, &applied, &WorkspaceOverrides::new());
         assert_eq!(
             plan,
             vec![("eDP-1".to_string(), 1, "/code.jpg".to_string())]
@@ -417,13 +512,17 @@ mod tests {
         // already applied -> no reload
         let mut applied = HashMap::new();
         applied.insert("eDP-1".to_string(), (1, "/code.jpg".to_string()));
-        assert!(plan_applies(&state, &assignments, &applied).is_empty());
+        assert!(
+            plan_applies(&state, &assignments, &applied, &WorkspaceOverrides::new()).is_empty()
+        );
 
         // switching windows within the same workspace (active flag moves in
         // state) still resolves to the same file/id -> still no-op
         for info in state.values_mut() {
             info.is_active = info.id == 2;
         }
-        assert!(plan_applies(&state, &assignments, &applied).is_empty());
+        assert!(
+            plan_applies(&state, &assignments, &applied, &WorkspaceOverrides::new()).is_empty()
+        );
     }
 }

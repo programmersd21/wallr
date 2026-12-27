@@ -245,16 +245,26 @@ fn apply_event_line(state: &mut HyprState, line: &str) -> EventAction {
 }
 
 /// spawn the hyprland worker thread. only called when hyprland is detected.
-pub fn spawn(handle: tokio::runtime::Handle, config_path: Option<PathBuf>, wallr_socket: PathBuf) {
+pub fn spawn(
+    handle: tokio::runtime::Handle,
+    config_path: Option<PathBuf>,
+    wallr_socket: PathBuf,
+    overrides: std::sync::Arc<crate::niri::WorkspaceOverrides>,
+) {
     let spawned = std::thread::Builder::new()
         .name("wallr-hyprland".into())
-        .spawn(move || run(handle, config_path, wallr_socket));
+        .spawn(move || run(handle, config_path, wallr_socket, overrides));
     if let Err(error) = spawned {
         tracing::warn!("could not start hyprland workspace thread: {error}");
     }
 }
 
-fn run(handle: tokio::runtime::Handle, config_path: Option<PathBuf>, wallr_socket: PathBuf) {
+fn run(
+    handle: tokio::runtime::Handle,
+    config_path: Option<PathBuf>,
+    wallr_socket: PathBuf,
+    overrides: std::sync::Arc<crate::niri::WorkspaceOverrides>,
+) {
     let Some(dir) = hypr_dir() else {
         return;
     };
@@ -287,6 +297,7 @@ fn run(handle: tokio::runtime::Handle, config_path: Option<PathBuf>, wallr_socke
                 &wallr_socket,
                 &state.workspaces,
                 &mut applied,
+                &overrides,
             );
         }
         let reader = BufReader::new(stream);
@@ -304,6 +315,7 @@ fn run(handle: tokio::runtime::Handle, config_path: Option<PathBuf>, wallr_socke
                         &wallr_socket,
                         &state.workspaces,
                         &mut applied,
+                        &overrides,
                     );
                 }
                 EventAction::Refresh => {
@@ -319,6 +331,7 @@ fn run(handle: tokio::runtime::Handle, config_path: Option<PathBuf>, wallr_socke
                             &wallr_socket,
                             &state.workspaces,
                             &mut applied,
+                            &overrides,
                         );
                     }
                 }

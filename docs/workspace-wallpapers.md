@@ -20,7 +20,13 @@ wallpaper:
 ```
 
 a name match wins over an id match. workspaces without an assignment keep
-whatever the output already shows. assignments are cached and re-read only when the config file changes, and
+whatever the output already shows. manual changes stick: if you set a different wallpaper while on a
+workspace (with `wallr set`, a restore, or ML4W), that choice is remembered
+for that workspace for the rest of the session and wins over the config
+assignment when you switch back, instead of being reverted. to make a manual
+choice permanent across restarts, update its `file:` in the config.
+
+assignments are cached and re-read only when the config file changes, and
 switches are applied instantly (no transition), so flipping between
 workspaces feels immediate. theming follows the wallpaper like a normal
 set: with a theme provider configured, colors regenerate for the workspace
