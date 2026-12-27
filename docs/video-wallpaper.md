@@ -21,13 +21,19 @@ If visible playback stops advancing, wallr retries the decoder up to three
 times with bounded backoff, then logs an error and stops that playback.
 
 the decoder queues a bounded number of frames, capped at three frames and
-256 mib of decoded frame data per decoder. playback can hold one additional
-pending frame, so one decoder retains at most 512 mib of application-owned
-decoded frame data in the worst case. multiple active outputs multiply this
-per-decoder bound. if playback falls behind, stale frames are dropped instead
-of allowing the queue to grow. this budget does not cover ffmpeg internal
-buffers, hardware frame pools, conversion buffers, gpu textures, or per-output
-renderer resources.
+128 mib of decoded frame data per decoder (checked in bytes before a frame
+is accepted, so frame size matters, not just frame count). playback can hold
+one additional pending frame on top of the queue; a single frame is bounded
+by a 128 mib sanity cap, and a 4k rgba frame is about 33 mib (12 mib as
+nv12), so the realistic per-decoder footprint stays well under the queue cap
+plus one frame. multiple active outputs multiply this per-decoder bound:
+each output still runs its own decoder, deliberately, so per-output timing,
+fps limits and looping stay independent. if playback falls behind, stale
+frames are dropped instead of allowing the queue to grow. this budget does
+not cover ffmpeg internal buffers, hardware frame pools, conversion buffers,
+gpu textures, or per-output renderer resources. large frame allocations use
+the allocator's mmap path (threshold tuned at startup), so freed frames
+return to the OS instead of lingering in the heap.
 
 presentation follows video timestamps. when a frame has no presentation
 timestamp, wallr derives its fallback position from the stream's nominal frame

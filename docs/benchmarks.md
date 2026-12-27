@@ -43,6 +43,30 @@ keep results with the host, compositor, gpu, driver, display layout, media,
 and software versions. measurements from different machines are not directly
 comparable. one run does not establish a universal winner.
 
+
+## 0.13.0 measured notes (nyx, cachyos, dynamic ffmpeg)
+
+idle settled static wallpaper, release build: wallr rss 32.7 mib / pss
+13.4 mib / anonymous 6.1 mib / private 10.9 mib, 4 threads, 0.0% cpu (awww:
+2.7 / 0.6 / 0.2 mib, 1 thread). most of wallr's rss is shared-library text
+(26.7 mib non-anonymous): the daemon binary links the ffmpeg libraries and
+the wgpu/vulkan stack even though the static path never initializes them, and
+linux counts those shared pages in every mapped process's rss. pss and
+anonymous memory are the comparable private-cost figures. splitting video
+into a separate worker process was evaluated and deferred: the daemon would
+still need the frame data, and copying decoded frames over ipc would offset
+much of the saving while adding process-lifecycle failure modes. the static
+path already avoids gpu initialization, the theme worker now starts lazily,
+and allocator tuning (large allocations mmap-backed, trim on commit) keeps
+freed frame memory out of the heap.
+
+video probe on a generated 1080p30 clip (`benchmarks/video-20261227-072357.md`):
+software decode 171 fps with zero dropped frames, vaapi hardware-active at
+93 fps, nvdec unavailable on this host (no nvidia device) and correctly
+reported as software fallback. two-output and 4k runs were not tested on
+this machine (single output attached); multi-output results must come from a
+dual-display host.
+
 # endurance check
 
 run `scripts/soak.sh --media FILE` to cycle media through the local daemon and

@@ -149,6 +149,11 @@ enum ThemeJob {
 struct ThemeJobQueue {
     sender: crossbeam_channel::Sender<ThemeJob>,
     receiver: crossbeam_channel::Receiver<ThemeJob>,
+    /// worker-end receiver, taken on first submit: the theme thread starts
+    /// lazily so an idle daemon that never sets a wallpaper carries no
+    /// permanent theme thread.
+    worker: Arc<std::sync::Mutex<Option<crossbeam_channel::Receiver<ThemeJob>>>>,
+    generation: Arc<std::sync::atomic::AtomicU64>,
     submit_lock: Arc<std::sync::Mutex<()>>,
     last_error: Arc<std::sync::Mutex<Option<String>>>,
 }
@@ -156,13 +161,34 @@ struct ThemeJobQueue {
 impl ThemeJobQueue {
     fn start(generation: Arc<std::sync::atomic::AtomicU64>) -> std::io::Result<Self> {
         let (sender, receiver) = crossbeam_channel::bounded::<ThemeJob>(1);
-        let worker_receiver = receiver.clone();
         let last_error = Arc::new(std::sync::Mutex::new(None));
-        let worker_error = last_error.clone();
-        std::thread::Builder::new()
+        Ok(Self {
+            sender,
+            receiver: receiver.clone(),
+            worker: Arc::new(std::sync::Mutex::new(Some(receiver))),
+            generation,
+            submit_lock: Arc::new(std::sync::Mutex::new(())),
+            last_error,
+        })
+    }
+
+    /// spawn the theme worker on first use. returns false (job dropped by
+    /// the caller) if the thread could not be created.
+    fn ensure_worker(&self) -> bool {
+        let mut slot = match self.worker.lock() {
+            Ok(slot) => slot,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let Some(worker_receiver) = slot.take() else {
+            return true;
+        };
+        let generation = self.generation.clone();
+        let worker_error = self.last_error.clone();
+        let thread_receiver = worker_receiver.clone();
+        let spawned = std::thread::Builder::new()
             .name("wallr-theme".into())
             .spawn(move || {
-                while let Ok(job) = worker_receiver.recv() {
+                while let Ok(job) = thread_receiver.recv() {
                     match job {
                         ThemeJob::Before {
                             hooks,
@@ -218,13 +244,15 @@ impl ThemeJobQueue {
                         }
                     }
                 }
-            })?;
-        Ok(Self {
-            sender,
-            receiver,
-            submit_lock: Arc::new(std::sync::Mutex::new(())),
-            last_error,
-        })
+            });
+        match spawned {
+            Ok(_) => true,
+            Err(error) => {
+                *slot = Some(worker_receiver);
+                tracing::warn!("could not start theme worker: {error}");
+                false
+            }
+        }
     }
 
     fn last_error(&self) -> Option<String> {
@@ -236,6 +264,10 @@ impl ThemeJobQueue {
             .submit_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !self.ensure_worker() {
+            tracing::warn!("theme worker unavailable; wallpaper remains applied");
+            return;
+        }
         if enqueue_latest(&self.sender, &self.receiver, job).is_err() {
             tracing::warn!("theme worker has stopped; wallpaper remains applied");
         }

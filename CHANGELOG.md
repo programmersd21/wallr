@@ -13,6 +13,15 @@
   daemon; a shader that fails to compile keeps its previous working pipeline
   and reports diagnostics instead of interrupting playback.
 
+### performance
+
+- video frame queues are now capped at 128 MiB of decoded data per decoder
+  (byte-checked before a frame is accepted), down from 256 MiB, with the
+  memory accounting documented in `docs/video-wallpaper.md`.
+- the theme worker thread now starts lazily on first use instead of at
+  daemon startup, trimming idle thread and stack overhead for daemons that
+  only display static wallpapers.
+
 ## [0.12.0] - 2026-12-26
 
 ### fixed

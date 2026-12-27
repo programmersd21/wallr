@@ -14,7 +14,10 @@ wallr client ── unix socket ── wallr-daemon ── wayland compositor
 ## startup and idle
 
 the client avoids creating an async runtime for simple local commands such as
-`wallr config path`. the daemon uses a current-thread tokio runtime. static
+`wallr config path`. the daemon uses a current-thread tokio runtime. the
+theme worker thread starts lazily on first use, and the wgpu renderer is
+created lazily on the first transition or live-media frame, so a daemon that
+only ever shows settled static wallpapers pays neither cost. static
 wallpapers use `wl_shm` when the surface protocol allows it; transitions, gif,
 video, and surfaces already using the gpu path use wgpu. settled wallpapers do
 not run a frame loop.
@@ -51,8 +54,12 @@ consume the pool used by command handling.
 
 ## live media
 
-gif frames follow their timing metadata. ffmpeg decodes video using a bounded
-frame queue and timestamp-based presentation. frames with valid presentation
+gif frames follow their timing metadata. decoded gif frames live in a
+byte-budgeted cache (32 mib; compressed-cache and decoded-memory limits are
+separate) and larger animations stream-decode their tail on demand. ffmpeg
+decodes video using a bounded frame queue (at most three frames and 128 mib
+per decoder, byte-checked before accepting a frame) and timestamp-based
+presentation. frames with valid presentation
 timestamps are normalized onto the playback timeline; when timestamps are
 missing, wallr derives fallback positions from the stream's nominal frame
 interval. old frames may be dropped when playback falls behind. requested hardware decoding is reported as active only

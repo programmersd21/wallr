@@ -401,7 +401,7 @@ pub struct VideoDecoder {
 
 /// maximum total bytes retained by a decoder's frame queue. this bounds
 /// memory use even when only a few very large frames are queued.
-pub(crate) const MAX_VIDEO_FRAME_QUEUE_BYTES: usize = 256 * 1024 * 1024;
+pub(crate) const MAX_VIDEO_FRAME_QUEUE_BYTES: usize = 128 * 1024 * 1024;
 const SEEK_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 const HW_TRANSFER_FAILURE_LIMIT: u8 = 3;
 
