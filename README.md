@@ -95,7 +95,7 @@ wallr requires a wayland compositor that implements `wlr-layer-shell`. support d
 |:--|:--|
 | hyprland | supported |
 | sway | supported |
-| niri | supported; add the layer rule below so the wallpaper sits behind the desktop |
+| niri | supported, including per-workspace wallpapers; add the layer rule below so the wallpaper sits behind the desktop |
 | mangowm | supported |
 | kde plasma wayland | conditional on layer-shell support in the compositor version |
 | gnome/mutter | unsupported; the required protocol is not provided |
