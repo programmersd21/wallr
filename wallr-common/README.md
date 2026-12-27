@@ -5,7 +5,7 @@ does not depend on wayland, wgpu, or ffmpeg.
 
 ```toml
 [dependencies]
-wallr-common = "0.12.0"
+wallr-common = "0.13.0"
 ```
 
 ## license

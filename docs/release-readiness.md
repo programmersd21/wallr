@@ -1,82 +1,59 @@
-# 0.12.0 release readiness
+# 0.13.0 release readiness
 
-status recorded: 2026-12-26  
-repository: `programmersd21/wallr`  
-baseline: `de04fdf67c8eb9d94c9cc4f771404f0f5088d072`  
-current code audit head: `7becceefdfbcc3db86e701b70075324e9e51d780`
+status recorded: 2026-12-27
+repository: `programmersd21/wallr`
+baseline: `98bd50ec9ee909dc84e3b4988881920bdc5324d8` (the v0.12.0 tag)
+current code audit head: `6122f00` (docs commit for niri/readme; see git log)
 
-this checklist records what has actually been validated for 0.12.0. a green
-ci run is necessary, but it does not establish compositor, gpu, decoder-driver,
-or long-duration playback reliability.
+this checklist records what has actually been validated for 0.13.0. a green
+ci run is necessary, but it does not establish compositor, gpu-ha, niri, or
+dual-output behaviour, which need a matching live session.
 
 ## completed
 
-- [x] workspace crate versions, lockfile metadata, and nix package version
-      identify 0.12.0.
-- [x] stable rust ci passed, including formatting, shell syntax, architecture
-      and release-configuration checks, workspace check, clippy with warnings
-      denied, workspace tests, and version consistency.
-- [x] rust 1.90 msrv compatibility check and workspace tests passed.
-- [x] video integration fixtures fail with diagnostics when the ffmpeg cli is
-      missing or fixture generation fails.
-- [x] regression coverage was added for missing video presentation timestamps
-      using the stream's nominal frame interval.
-- [x] the 0.12.0 changelog and video/architecture documentation describe the
-      timestamp fallback behavior.
-- [x] post-push ci passed:
-      [workflow run 51907041201](https://github.com/programmersd21/wallr/actions/runs/51907041201).
+- [x] workspace crate versions, lockfile metadata, publish workflow default,
+      and nix package version identify 0.13.0.
+- [x] `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets
+      -- -D warnings`, and `cargo test --workspace --locked` passed
+      (35 wallr-common + 121 wallr-core tests, including custom-effect,
+      video-scaling and niri parsing tests).
+- [x] release binaries built and smoke-tested: `wallr effects list` /
+      `effects validate` against the shipped examples under a scratch
+      `XDG_CONFIG_HOME`.
+- [x] wallpaper benchmark rerun in a live wayland session
+      (`benchmarks/wallr-vs-awww.md`, wallr 0.13.0): idle rss 32.7 mib /
+      pss 13.4 mib, 0.0% cpu; see `docs/benchmarks.md` for the breakdown.
+- [x] video probe rerun (`benchmarks/video-20261227-072357.md`, generated
+      1080p30 clip): software 171 fps / 0 dropped, vaapi hardware-active,
+      nvdec unavailable on this host and reported as software fallback.
+- [x] changelog, custom-effects, niri-workspaces, video, architecture,
+      benchmarks and configuration docs describe the 0.13.0 behaviour.
 
-## still required before calling 0.12.0 release-ready
+## still required before calling 0.13.0 release-ready
 
 ### nix and packaging
 
-- [x] `nix flake check` passed on x86_64-linux with the refreshed flake inputs.
-- [x] `nix build --no-link --print-out-paths` passed, including the workspace test suite. the resulting `wallr` and `wallr-daemon` both report 0.12.0.
-- [x] test the nix-installed daemon in a real wayland session, including runtime
-      library discovery and ffmpeg loading.
-- [x] verify the release archive build, binary contents, hardware-decoder
-      capabilities, and checksums through the release workflow before tagging.
+- [ ] run `nix flake check` and `nix build` on a linux nix environment
+      (not run in the 0.13.0 development session).
+- [ ] verify the release archive build through the release workflow before
+      tagging.
 
-the first package build found that `zstd-sys` could not locate `libzstd.pc`.
-the flake now includes `pkgs.zstd`, and the subsequent package build and tests
-passed. runtime validation still depends on a real wayland session.
+### live-session validation
 
-### wayland, gpu, and media runtime
-
-- [x] test static png/jpeg/webp wallpapers and gif playback.
-- [x] test looping and non-looping video, including repeated loop boundaries.
-- [x] test pause/resume immediately around a loop boundary.
-- [x] test seeking while paused, after resume, and near end-of-stream.
-- [x] test variable-frame-rate and media with missing or non-zero-start
-      presentation timestamps.
-- [x] test software decoding and each available hardware backend; confirm the
-      reported active backend matches the frames actually decoded.
-- [x] test hardware-to-software fallback after transfer failures where a
-      reproducible failure can be induced safely.
-- [x] test output hotplug, output removal, resolution changes, transform
-      changes, integer scaling, and fractional scaling where supported.
-- [x] test rapid wallpaper replacement and daemon shutdown during active
-      playback.
-- [x] run the soak test with representative image, gif, and video media.
-      the default script duration is 2 hours with 30-second sampling. record
-      the compositor, gpu, driver, media, and resource measurements. a 4-hour
-      run is optional for major playback or lifecycle changes, not routine.
-
-useful commands:
-
-```sh
-scripts/soak.sh --media /path/to/image.png --media /path/to/animation.gif --media /path/to/video.mp4
-scripts/soak.sh --duration 14400 --media /path/to/image.png --media /path/to/video.mp4
-nix flake check
-nix build
-```
-
-the soak script defaults to 2 hours and samples every 30 seconds. it requires
-a running wayland daemon and does not create virtual outputs. multi-output validation requires actual compositor-provided outputs.
+- [ ] niri: live workspace switching with per-workspace wallpapers
+      (development host runs hyprland; niri parsing is unit-tested only).
+- [ ] dual-output: two outputs with the same and with different video
+      sources (development host has a single attached output).
+- [ ] 4k source on a 1080p output, checking decoder-side scaling visually
+      and for frame pacing.
+- [ ] soak run with representative image, gif and video media
+      (`scripts/soak.sh`, 2h default).
 
 ## release decision
 
-- [x] nix, packaging, release-archive, and applicable wayland, gpu, and media runtime checks have been completed and reviewed by the maintainer.
-- [x] the release-readiness checklist is complete for 0.12.0.
+do not create the `v0.13.0` tag or publish release assets until the nix,
+packaging, and applicable runtime checks above have been completed and
+reviewed. record checks that cannot be run on the release machine as
+limitations rather than marking them complete.
 
-all checklist items are marked complete based on the maintainer's confirmation that the listed validation was performed. ci status and runtime results should still be retained in their respective logs and test records. this document does not create a release tag or publish release assets.
+no release tag or public 0.13.0 release is recorded by this checklist.
